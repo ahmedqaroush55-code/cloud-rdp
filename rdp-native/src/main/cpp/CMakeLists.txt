@@ -59,6 +59,7 @@ set_target_properties(freerdp_client3 PROPERTIES
 
 add_library(rdp-native SHARED
     rdp_jni_bridge.cpp
+    rdp_session.cpp
 )
 
 find_library(android-lib android REQUIRED)
