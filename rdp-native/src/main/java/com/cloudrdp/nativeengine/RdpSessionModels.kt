@@ -12,7 +12,28 @@ object RdpPointerFlags {
     const val WHEEL: Int = 0x0200
     const val HWHEEL: Int = 0x0400
     const val WHEEL_NEGATIVE: Int = 0x0100
+
+    /**
+     * Encodes a signed RDP wheel rotation step (`-255 .. +255`) using 9-bit two's complement
+     * per `MS-RDPBCGR 2.2.8.1.1.3.1.1.3` (`xf_client.c` convention).
+     */
+    fun encodeWheelFlags(horizontal: Boolean, deltaUnits: Int): Int {
+        val axisFlag = if (horizontal) HWHEEL else WHEEL
+        val clamped = deltaUnits.coerceIn(-255, 255)
+        return if (clamped >= 0) {
+            axisFlag or (clamped and 0x00FF)
+        } else {
+            val mag = (-clamped).coerceIn(1, 255)
+            axisFlag or WHEEL_NEGATIVE or ((0x0100 - mag) and 0x00FF)
+        }
+    }
 }
+
+data class SessionHudStats(
+    val fps: Int = 0,
+    val rttMs: Int = 0,
+    val droppedFrames: Int = 0,
+)
 
 /**
  * FreeRDP keyboard flags (`freerdp/input.h`).

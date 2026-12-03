@@ -5,15 +5,19 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.view.Surface
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -33,24 +37,42 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.cloudrdp.app.session.OverlayPointerUiState
 import com.cloudrdp.app.session.RdpGlSurfaceView
-import com.cloudrdp.input.RdpScancodes
+import com.cloudrdp.input.GestureEffect
+import com.cloudrdp.input.InteractionMode
+import com.cloudrdp.input.RdpMacro
+import com.cloudrdp.input.StickyModifierKey
+import com.cloudrdp.input.StickyModifierState
+import com.cloudrdp.input.XtScancode
 import com.cloudrdp.nativeengine.PendingCertificatePrompt
 import com.cloudrdp.nativeengine.RdpSessionState
+import com.cloudrdp.nativeengine.SessionHudStats
 import com.cloudrdp.nativeengine.VideoPipelineMode
 import kotlinx.coroutines.flow.SharedFlow
+import kotlin.math.roundToInt
 
 @Composable
 fun ActiveSessionScreen(
     sessionState: RdpSessionState,
     videoPipelineMode: VideoPipelineMode,
+    hudStats: SessionHudStats,
+    interactionMode: InteractionMode,
+    modifierStates: Map<StickyModifierKey, StickyModifierState>,
     clipboardSyncEnabled: Boolean,
+    magnifierEnabled: Boolean,
+    showLatencyHud: Boolean,
     remoteClipboardText: SharedFlow<String>,
     softwareFrameSignal: SharedFlow<Unit>,
     pendingCertificate: PendingCertificatePrompt?,
@@ -58,17 +80,23 @@ fun ActiveSessionScreen(
     onCodecSurfaceReleased: () -> Unit,
     uploadSoftwareTextureOnGlThread: (Int) -> Boolean,
     onViewportSizeChanged: (Int, Int) -> Unit,
+    onGestureEffect: (GestureEffect) -> Unit,
+    onModifierTap: (StickyModifierKey) -> Unit,
+    onEssentialKeyTap: (XtScancode) -> Unit,
+    onToggleInteractionMode: () -> Unit,
     onToggleClipboardSync: () -> Unit,
+    onToggleMagnifier: () -> Unit,
+    onToggleLatencyHud: () -> Unit,
+    onTriggerMacro: (RdpMacro) -> Unit,
     onLocalClipboardChanged: (String) -> Unit,
-    onSingleTapClick: (Int, Int) -> Unit,
-    onPointerMove: (Int, Int) -> Unit,
     onScancodeKey: (code: Int, extended: Boolean, down: Boolean) -> Unit,
-    onTapScancode: (code: Int, extended: Boolean) -> Unit,
     onCommitUnicodeText: (CharSequence) -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val context = LocalContext.current
     var glViewRef by remember { mutableStateOf<RdpGlSurfaceView?>(null) }
+    var overlayPointer by remember { mutableStateOf(OverlayPointerUiState()) }
+
     val latestVideoMode by rememberUpdatedState(videoPipelineMode)
     val latestClipEnabled by rememberUpdatedState(clipboardSyncEnabled)
 
@@ -77,14 +105,12 @@ fun ActiveSessionScreen(
         onDisconnect()
     }
 
-    // Request GL render whenever software fallback staging buffer receives dirty scanlines
     LaunchedEffect(softwareFrameSignal) {
         softwareFrameSignal.collect {
             glViewRef?.requestRender()
         }
     }
 
-    // Re-render when switching between software fallback and zero-copy H.264 OES
     LaunchedEffect(videoPipelineMode) {
         glViewRef?.requestRender()
     }
@@ -142,94 +168,71 @@ fun ActiveSessionScreen(
                     videoModeProvider = { latestVideoMode },
                     uploadSoftwareTexture = uploadSoftwareTextureOnGlThread,
                     onViewportSizeChanged = onViewportSizeChanged,
-                    onSingleTapClick = onSingleTapClick,
-                    onPointerMove = onPointerMove,
+                    onGestureEffect = onGestureEffect,
+                    onOverlayStateChanged = { overlayPointer = it },
                     onScancodeKey = onScancodeKey,
                     onCommitUnicodeText = onCommitUnicodeText,
                 ).also { view ->
-                    view.desktopWidth = desktopW
-                    view.desktopHeight = desktopH
+                    view.syncGestureSettings(interactionMode, magnifierEnabled, desktopW, desktopH)
                     glViewRef = view
                 }
             },
             update = { view ->
-                if (view.desktopWidth != desktopW || view.desktopHeight != desktopH) {
-                    view.desktopWidth = desktopW
-                    view.desktopHeight = desktopH
-                    view.requestRender()
-                }
+                view.syncGestureSettings(interactionMode, magnifierEnabled, desktopW, desktopH)
                 glViewRef = view
             },
         )
 
-        // Compact codec HUD pill (top-left)
-        ComposeSurface(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .statusBarsPadding()
-                .padding(10.dp),
-            shape = RoundedCornerShape(16.dp),
-            color = Color(0xB30F172A),
+        // Local 60fps Trackpad Virtual Pointer Overlay (zero touch interception)
+        if (sessionState is RdpSessionState.Connected &&
+            interactionMode == InteractionMode.TRACKPAD
         ) {
-            val modeText = if (videoPipelineMode == VideoPipelineMode.HARDWARE_H264_OES) {
-                "H.264 OES • ${desktopW}×${desktopH}"
-            } else {
-                "RFX/SW • ${desktopW}×${desktopH}"
-            }
-            Text(
-                text = modeText,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (videoPipelineMode == VideoPipelineMode.HARDWARE_H264_OES) {
-                    Color(0xFF4ADE80)
-                } else {
-                    Color(0xFF94A3B8)
-                },
+            TrackpadCursorCanvas(
+                cursorX = overlayPointer.screenX,
+                cursorY = overlayPointer.screenY,
             )
         }
 
-        // Minimalist floating session bar (top-right)
-        ComposeSurface(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .statusBarsPadding()
-                .padding(10.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = Color(0xCC0F172A),
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = { glViewRef?.showSoftKeyboard() }) {
-                    Text("Kbd", color = MaterialTheme.colorScheme.primary)
-                }
-                TextButton(onClick = onToggleClipboardSync) {
-                    Text(
-                        text = if (clipboardSyncEnabled) "Clip:ON" else "Clip:OFF",
-                        color = if (clipboardSyncEnabled) Color(0xFF22D3EE) else Color(0xFF94A3B8),
-                    )
-                }
-                TextButton(onClick = {
-                    onTapScancode(RdpScancodes.ESC.code, RdpScancodes.ESC.extended)
-                }) {
-                    Text("Esc", color = Color.White)
-                }
-                TextButton(onClick = {
-                    onTapScancode(RdpScancodes.TAB.code, RdpScancodes.TAB.extended)
-                }) {
-                    Text("Tab", color = Color.White)
-                }
-                TextButton(onClick = {
-                    glViewRef?.hideSoftKeyboard()
-                    onDisconnect()
-                }) {
-                    Text("Exit", color = Color(0xFFF87171), fontWeight = FontWeight.SemiBold)
-                }
-            }
+        // Optional Circular Magnifier Loupe offset above fingertip
+        if (overlayPointer.loupeVisible) {
+            MagnifierLoupeOverlay(state = overlayPointer)
         }
+
+        // Optional Latency HUD Micro-Badge (RTT ms + FPS + Codec + Zoom)
+        if (showLatencyHud) {
+            LatencyHudBadge(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(10.dp),
+                hudStats = hudStats,
+                videoMode = videoPipelineMode,
+                zoomScale = overlayPointer.zoomScale,
+            )
+        }
+
+        // Collapsible Draggable Floating Scancode Toolbar
+        FloatingRdpToolbar(
+            modifierStates = modifierStates,
+            interactionMode = interactionMode,
+            clipboardSyncEnabled = clipboardSyncEnabled,
+            magnifierEnabled = magnifierEnabled,
+            showLatencyHud = showLatencyHud,
+            isZoomed = overlayPointer.zoomScale > 1.01f,
+            onModifierTap = onModifierTap,
+            onEssentialKeyTap = onEssentialKeyTap,
+            onToggleInteractionMode = onToggleInteractionMode,
+            onToggleKeyboard = { glViewRef?.toggleSoftKeyboard() },
+            onToggleClipboardSync = onToggleClipboardSync,
+            onToggleMagnifier = onToggleMagnifier,
+            onToggleLatencyHud = onToggleLatencyHud,
+            onResetZoom = { glViewRef?.resetViewportZoom() },
+            onTriggerMacro = onTriggerMacro,
+            onDisconnect = {
+                glViewRef?.hideSoftKeyboard()
+                onDisconnect()
+            },
+        )
 
         if (sessionState is RdpSessionState.Connecting) {
             ComposeSurface(
@@ -302,6 +305,112 @@ fun ActiveSessionScreen(
                     Text("Abort Connection")
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun TrackpadCursorCanvas(cursorX: Float, cursorY: Float) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val x = cursorX.coerceIn(0f, size.width)
+        val y = cursorY.coerceIn(0f, size.height)
+        val arrow = Path().apply {
+            moveTo(x, y)
+            lineTo(x, y + 26f)
+            lineTo(x + 7.5f, y + 19.5f)
+            lineTo(x + 13f, y + 30f)
+            lineTo(x + 17.5f, y + 27.5f)
+            lineTo(x + 12f, y + 17.5f)
+            lineTo(x + 20f, y + 17.5f)
+            close()
+        }
+        drawPath(path = arrow, color = Color.White)
+        drawPath(path = arrow, color = Color(0xFF0F172A), style = Stroke(width = 2.2f))
+    }
+}
+
+@Composable
+private fun MagnifierLoupeOverlay(state: OverlayPointerUiState) {
+    val density = LocalDensity.current
+    val loupeDiameterDp = 104.dp
+    val loupeRadiusPx = with(density) { (loupeDiameterDp / 2).toPx() }
+    val verticalOffsetPx = with(density) { 96.dp.toPx() }
+
+    val centerX = state.loupeFingerX
+    val centerY = (state.loupeFingerY - verticalOffsetPx).coerceAtLeast(loupeRadiusPx + 8f)
+
+    ComposeSurface(
+        modifier = Modifier
+            .offset {
+                IntOffset(
+                    (centerX - loupeRadiusPx).roundToInt(),
+                    (centerY - loupeRadiusPx).roundToInt(),
+                )
+            }
+            .size(loupeDiameterDp),
+        shape = CircleShape,
+        color = Color(0xE60B1220),
+        border = BorderStroke(2.dp, Color(0xFF38BDF8)),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val mid = Offset(size.width / 2f, size.height / 2f)
+                drawLine(
+                    color = Color(0x6638BDF8),
+                    start = Offset(mid.x, 12f),
+                    end = Offset(mid.x, size.height - 12f),
+                    strokeWidth = 1.5f,
+                )
+                drawLine(
+                    color = Color(0x6638BDF8),
+                    start = Offset(12f, mid.y),
+                    end = Offset(size.width - 12f, mid.y),
+                    strokeWidth = 1.5f,
+                )
+                drawCircle(color = Color(0xFF22D3EE), radius = 4f, center = mid)
+            }
+            Text(
+                text = "${state.rdpX},${state.rdpY}",
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 10.dp),
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFFE2E8F0),
+            )
+        }
+    }
+}
+
+@Composable
+private fun LatencyHudBadge(
+    modifier: Modifier,
+    hudStats: SessionHudStats,
+    videoMode: VideoPipelineMode,
+    zoomScale: Float,
+) {
+    val rttColor = when {
+        hudStats.rttMs <= 0 -> Color(0xFF94A3B8)
+        hudStats.rttMs < 65 -> Color(0xFF4ADE80)
+        hudStats.rttMs < 140 -> Color(0xFFFBBF24)
+        else -> Color(0xFFF87171)
+    }
+    val codecTag = if (videoMode == VideoPipelineMode.HARDWARE_H264_OES) "H264" else "RFX"
+    val rttLabel = if (hudStats.rttMs > 0) "${hudStats.rttMs}ms" else "--ms"
+    val zoomLabel = if (zoomScale > 1.01f) " • ${"%.1f".format(zoomScale)}x" else ""
+
+    ComposeSurface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xB30B1220),
+        border = BorderStroke(1.dp, Color(0x3394A3B8)),
+    ) {
+        Text(
+            text = "$rttLabel • ${hudStats.fps}fps • $codecTag$zoomLabel",
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.labelSmall,
+            color = rttColor,
         )
     }
 }

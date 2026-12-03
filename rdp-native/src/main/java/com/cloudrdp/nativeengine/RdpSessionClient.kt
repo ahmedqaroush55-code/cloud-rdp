@@ -109,6 +109,9 @@ class RdpSessionClient(
     )
     val softwareFrameSignal: SharedFlow<Unit> = _softwareFrameSignal.asSharedFlow()
 
+    private val _hudStats = MutableStateFlow(SessionHudStats())
+    val hudStats: StateFlow<SessionHudStats> = _hudStats.asStateFlow()
+
     private val _pendingCertificate = MutableStateFlow<PendingCertificatePrompt?>(null)
     val pendingCertificate: StateFlow<PendingCertificatePrompt?> = _pendingCertificate.asStateFlow()
 
@@ -141,6 +144,37 @@ class RdpSessionClient(
         scope.launch {
             for (cmd in commandChannel) {
                 runCatching { cmd() }
+            }
+        }
+        scope.launch(baseDispatcher) {
+            var prevFrames = 0
+            var prevHandle = 0L
+            while (true) {
+                delay(1_000L)
+                val handle = activeHandle
+                if (handle != 0L && _state.value is RdpSessionState.Connected) {
+                    val totalFrames = FreeRdpBridge.getRenderedFrames(handle, baseDispatcher)
+                    val dropped = FreeRdpBridge.getDroppedFrames(handle, baseDispatcher)
+                    val rtt = FreeRdpBridge.getSessionRttMs(handle, baseDispatcher)
+                    val fps = if (handle == prevHandle) {
+                        (totalFrames - prevFrames).coerceAtLeast(0)
+                    } else {
+                        totalFrames.coerceAtLeast(0)
+                    }
+                    prevFrames = totalFrames
+                    prevHandle = handle
+                    _hudStats.value = SessionHudStats(
+                        fps = fps,
+                        rttMs = rtt,
+                        droppedFrames = dropped,
+                    )
+                } else {
+                    prevFrames = 0
+                    prevHandle = 0L
+                    if (_hudStats.value != SessionHudStats()) {
+                        _hudStats.value = SessionHudStats()
+                    }
+                }
             }
         }
     }
@@ -370,6 +404,42 @@ class RdpSessionClient(
             val handle = activeHandle
             if (handle == 0L) return@trySend
             FreeRdpBridge.sendMouseEvent(handle, RdpPointerFlags.MOVE, x, y, ioLane)
+        }
+    }
+
+    fun sendLeftButton(down: Boolean, x: Int, y: Int) {
+        commandChannel.trySend {
+            val handle = activeHandle
+            if (handle == 0L) return@trySend
+            val flags = if (down) {
+                RdpPointerFlags.BUTTON1_LEFT or RdpPointerFlags.DOWN
+            } else {
+                RdpPointerFlags.BUTTON1_LEFT
+            }
+            FreeRdpBridge.sendMouseEvent(handle, flags, x, y, ioLane)
+        }
+    }
+
+    fun sendRightButton(down: Boolean, x: Int, y: Int) {
+        commandChannel.trySend {
+            val handle = activeHandle
+            if (handle == 0L) return@trySend
+            val flags = if (down) {
+                RdpPointerFlags.BUTTON2_RIGHT or RdpPointerFlags.DOWN
+            } else {
+                RdpPointerFlags.BUTTON2_RIGHT
+            }
+            FreeRdpBridge.sendMouseEvent(handle, flags, x, y, ioLane)
+        }
+    }
+
+    fun sendWheelScroll(horizontal: Boolean, deltaUnits: Int, x: Int, y: Int) {
+        if (deltaUnits == 0) return
+        commandChannel.trySend {
+            val handle = activeHandle
+            if (handle == 0L) return@trySend
+            val flags = RdpPointerFlags.encodeWheelFlags(horizontal, deltaUnits)
+            FreeRdpBridge.sendMouseEvent(handle, flags, x, y, ioLane)
         }
     }
 

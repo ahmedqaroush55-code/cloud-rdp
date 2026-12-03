@@ -409,3 +409,14 @@ Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeGetDroppedFrames(
     }
     return 0;
 }
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeGetSessionRttMs(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle) {
+    if (auto session = LookupSession(handle)) {
+        return static_cast<jint>(session->GetCurrentRttMs());
+    }
+    return 0;
+}

@@ -242,6 +242,13 @@ object FreeRdpBridge {
             nativeGetDroppedFrames(handle)
         }
 
+    internal suspend fun getSessionRttMs(handle: Long, dispatcher: CoroutineDispatcher): Int =
+        withContext(dispatcher) {
+            if (handle == 0L || !isLibraryLoaded) return@withContext 0
+            assertWorkerThread()
+            nativeGetSessionRttMs(handle)
+        }
+
     private external fun nativeGetFreeRdpVersion(): String
     private external fun nativeGetBuildConfigSummary(): String
 
@@ -274,4 +281,5 @@ object FreeRdpBridge {
     private external fun nativeSetClipboardSyncEnabled(handle: Long, enabled: Boolean)
     private external fun nativeGetRenderedFrames(handle: Long): Int
     private external fun nativeGetDroppedFrames(handle: Long): Int
+    private external fun nativeGetSessionRttMs(handle: Long): Int
 }

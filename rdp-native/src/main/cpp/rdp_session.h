@@ -82,6 +82,8 @@ public:
         return hw_decoder_.GetDroppedFrames();
     }
 
+    uint32_t GetCurrentRttMs() const noexcept;
+
     bool IsHardwareH264Active() const noexcept {
         return hardware_h264_active_.load(std::memory_order_acquire);
     }
@@ -196,6 +198,7 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> hardware_h264_active_{false};
     std::atomic<uint32_t> sw_rendered_frames_{0};
+    std::atomic<uint32_t> baseline_rtt_ms_{0};
     std::thread worker_thread_;
 };
 

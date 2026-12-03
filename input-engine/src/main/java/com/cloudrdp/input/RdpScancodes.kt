@@ -8,12 +8,25 @@ data class XtScancode(
     val extended: Boolean = false,
 )
 
+enum class StickyModifierKey(val label: String, val scancode: XtScancode) {
+    CTRL("Ctrl", RdpScancodes.LEFT_CTRL),
+    ALT("Alt", RdpScancodes.LEFT_ALT),
+    WIN("Win", RdpScancodes.LEFT_WIN),
+    SHIFT("Shift", RdpScancodes.LEFT_SHIFT),
+}
+
+enum class RdpMacro(val label: String) {
+    CTRL_C("Ctrl+C"),
+    CTRL_V("Ctrl+V"),
+    ALT_TAB("Alt+Tab"),
+    CTRL_SHIFT_ESC("TaskMgr"),
+}
+
 /**
- * Pure Kotlin mapper from Android `KeyEvent.KEYCODE_*` constants to raw XT/PS2 RDP scancodes.
- * Avoids Android framework imports so unit tests run directly on the JVM.
+ * Pure Kotlin mapper from Android `KeyEvent.KEYCODE_*` constants and ASCII shortcut characters
+ * to raw XT/PS2 RDP scancodes.
  */
 object RdpScancodes {
-    // Essential XT Set 1 scancodes
     val ESC = XtScancode(0x01)
     val BACKSPACE = XtScancode(0x0E)
     val TAB = XtScancode(0x0F)
@@ -39,17 +52,12 @@ object RdpScancodes {
     val INSERT = XtScancode(0x52, extended = true)
     val DELETE = XtScancode(0x53, extended = true)
 
-    // Key letters used in common shortcuts (Ctrl+C, Ctrl+V, etc.)
+    val KEY_A = XtScancode(0x1E)
     val KEY_C = XtScancode(0x2E)
     val KEY_V = XtScancode(0x2F)
     val KEY_X = XtScancode(0x2D)
     val KEY_Z = XtScancode(0x2C)
-    val KEY_A = XtScancode(0x1E)
 
-    /**
-     * Maps Android `KeyEvent.KEYCODE_*` integer values to [XtScancode] where a direct
-     * non-character / navigation / modifier scancode should be dispatched.
-     */
     fun fromAndroidKeyCode(androidKeyCode: Int): XtScancode? = when (androidKeyCode) {
         111 -> ESC        // KEYCODE_ESCAPE
         67 -> BACKSPACE   // KEYCODE_DEL
@@ -86,6 +94,62 @@ object RdpScancodes {
         140 -> XtScancode(0x44) // KEYCODE_F10
         141 -> XtScancode(0x57) // KEYCODE_F11
         142 -> XtScancode(0x58) // KEYCODE_F12
+        else -> null
+    }
+
+    /**
+     * Maps ASCII letters/digits/symbols to raw US-QWERTY XT scancodes so terminal/IDE shortcuts
+     * (`Ctrl+C`, `Ctrl+Z`, `Alt+F`, `Win+R`) work reliably when sticky modifiers are active.
+     */
+    fun fromAsciiCharForShortcut(ch: Char): XtScancode? = when (ch.lowercaseChar()) {
+        'a' -> XtScancode(0x1E)
+        'b' -> XtScancode(0x30)
+        'c' -> XtScancode(0x2E)
+        'd' -> XtScancode(0x20)
+        'e' -> XtScancode(0x12)
+        'f' -> XtScancode(0x21)
+        'g' -> XtScancode(0x22)
+        'h' -> XtScancode(0x23)
+        'i' -> XtScancode(0x17)
+        'j' -> XtScancode(0x24)
+        'k' -> XtScancode(0x25)
+        'l' -> XtScancode(0x26)
+        'm' -> XtScancode(0x32)
+        'n' -> XtScancode(0x31)
+        'o' -> XtScancode(0x18)
+        'p' -> XtScancode(0x19)
+        'q' -> XtScancode(0x10)
+        'r' -> XtScancode(0x13)
+        's' -> XtScancode(0x1F)
+        't' -> XtScancode(0x14)
+        'u' -> XtScancode(0x16)
+        'v' -> XtScancode(0x2F)
+        'w' -> XtScancode(0x11)
+        'x' -> XtScancode(0x2D)
+        'y' -> XtScancode(0x15)
+        'z' -> XtScancode(0x2C)
+        '1' -> XtScancode(0x02)
+        '2' -> XtScancode(0x03)
+        '3' -> XtScancode(0x04)
+        '4' -> XtScancode(0x05)
+        '5' -> XtScancode(0x06)
+        '6' -> XtScancode(0x07)
+        '7' -> XtScancode(0x08)
+        '8' -> XtScancode(0x09)
+        '9' -> XtScancode(0x0A)
+        '0' -> XtScancode(0x0B)
+        '-' -> XtScancode(0x0C)
+        '=' -> XtScancode(0x0D)
+        '[' -> XtScancode(0x1A)
+        ']' -> XtScancode(0x1B)
+        ';' -> XtScancode(0x27)
+        '\'' -> XtScancode(0x28)
+        '`' -> XtScancode(0x29)
+        '\\' -> XtScancode(0x2B)
+        ',' -> XtScancode(0x33)
+        '.' -> XtScancode(0x34)
+        '/' -> XtScancode(0x35)
+        ' ' -> SPACE
         else -> null
     }
 }

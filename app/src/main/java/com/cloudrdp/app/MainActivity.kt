@@ -31,7 +31,12 @@ class MainActivity : ComponentActivity() {
 fun CloudRdpAppRoot(vm: SessionViewModel = viewModel()) {
     val sessionState by vm.sessionState.collectAsStateWithLifecycle()
     val videoPipelineMode by vm.videoPipelineMode.collectAsStateWithLifecycle()
+    val hudStats by vm.hudStats.collectAsStateWithLifecycle()
+    val interactionMode by vm.interactionMode.collectAsStateWithLifecycle()
+    val modifierStates by vm.modifierStates.collectAsStateWithLifecycle()
     val clipboardSyncEnabled by vm.clipboardSyncEnabled.collectAsStateWithLifecycle()
+    val magnifierEnabled by vm.magnifierEnabled.collectAsStateWithLifecycle()
+    val showLatencyHud by vm.showLatencyHud.collectAsStateWithLifecycle()
     val pendingCertificate by vm.pendingCertificate.collectAsStateWithLifecycle()
     val engineInfo by vm.engineInfo.collectAsStateWithLifecycle()
 
@@ -50,7 +55,12 @@ fun CloudRdpAppRoot(vm: SessionViewModel = viewModel()) {
         ActiveSessionScreen(
             sessionState = sessionState,
             videoPipelineMode = videoPipelineMode,
+            hudStats = hudStats,
+            interactionMode = interactionMode,
+            modifierStates = modifierStates,
             clipboardSyncEnabled = clipboardSyncEnabled,
+            magnifierEnabled = magnifierEnabled,
+            showLatencyHud = showLatencyHud,
             remoteClipboardText = vm.remoteClipboardText,
             softwareFrameSignal = vm.softwareFrameSignal,
             pendingCertificate = pendingCertificate,
@@ -58,12 +68,16 @@ fun CloudRdpAppRoot(vm: SessionViewModel = viewModel()) {
             onCodecSurfaceReleased = vm::onCodecSurfaceReleased,
             uploadSoftwareTextureOnGlThread = vm::uploadSoftwareFrameOnGlThread,
             onViewportSizeChanged = vm::onViewportSizeChanged,
+            onGestureEffect = vm::onGestureEffect,
+            onModifierTap = vm::onModifierTapped,
+            onEssentialKeyTap = vm::onEssentialKeyTapped,
+            onToggleInteractionMode = vm::toggleInteractionMode,
             onToggleClipboardSync = vm::toggleClipboardSync,
+            onToggleMagnifier = vm::toggleMagnifier,
+            onToggleLatencyHud = vm::toggleLatencyHud,
+            onTriggerMacro = vm::onTriggerMacro,
             onLocalClipboardChanged = vm::onLocalClipboardChanged,
-            onSingleTapClick = vm::onSingleTapClick,
-            onPointerMove = vm::onPointerMove,
             onScancodeKey = vm::onScancodeKey,
-            onTapScancode = vm::onTapScancode,
             onCommitUnicodeText = vm::onCommitUnicodeText,
             onDisconnect = vm::disconnectSession,
         )

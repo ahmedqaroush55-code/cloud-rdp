@@ -41,4 +41,12 @@ class RdpSessionModelsTest {
         prompt.accept()
         assertEquals(true, deferred.await())
     }
+
+    @Test
+    fun `encodeWheelFlags encodes positive and 9-bit twos-complement negative steps`() {
+        assertEquals(0x0278, RdpPointerFlags.encodeWheelFlags(horizontal = false, deltaUnits = 120))
+        assertEquals(0x0388, RdpPointerFlags.encodeWheelFlags(horizontal = false, deltaUnits = -120))
+        assertEquals(0x0478, RdpPointerFlags.encodeWheelFlags(horizontal = true, deltaUnits = 120))
+        assertEquals(0x0588, RdpPointerFlags.encodeWheelFlags(horizontal = true, deltaUnits = -120))
+    }
 }

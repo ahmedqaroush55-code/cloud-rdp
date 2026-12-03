@@ -5,9 +5,11 @@
 #include <stdlib.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 extern "C" {
+#include <freerdp/autodetect.h>
 #include <freerdp/channels/channels.h>
 #include <freerdp/channels/cliprdr.h>
 #include <freerdp/channels/disp.h>
@@ -598,6 +600,7 @@ bool RdpSession::OnPreConnect(freerdp* instance) {
     freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_DynamicResolutionUpdate, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_RedirectClipboard, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_NetworkAutoDetect, TRUE);
 
     PubSub_SubscribeChannelConnected(instance->context->pubSub, CallbackChannelConnected);
     PubSub_SubscribeChannelDisconnected(instance->context->pubSub, CallbackChannelDisconnected);
@@ -1229,6 +1232,7 @@ void RdpSession::WorkerThreadMain() {
         return;
     }
 
+    const auto connect_t0 = std::chrono::steady_clock::now();
     if (!freerdp_connect(instance)) {
         const UINT32 err = freerdp_get_last_error(rdp_context_);
         const char* err_str = freerdp_get_last_error_string(err);
@@ -1245,6 +1249,13 @@ void RdpSession::WorkerThreadMain() {
         }
         return;
     }
+    const auto connect_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - connect_t0)
+                                .count();
+    // Initial NLA/TLS handshake takes ~3-4 round-trips; estimate 1-RTT baseline until autodetect updates
+    baseline_rtt_ms_.store(
+        static_cast<uint32_t>(std::clamp<int64_t>(connect_ms / 4, 1, 2000)),
+        std::memory_order_relaxed);
 
     const bool loop_clean = RunEventLoop(instance);
     const UINT32 last_err = freerdp_get_last_error(rdp_context_);
@@ -1262,6 +1273,20 @@ void RdpSession::WorkerThreadMain() {
             last_err_name != nullptr ? last_err_name : "Session dropped unexpectedly",
             static_cast<int32_t>(last_err));
     }
+}
+
+uint32_t RdpSession::GetCurrentRttMs() const noexcept {
+    if (rdp_context_ != nullptr && rdp_context_->autodetect != nullptr) {
+        const UINT32 avg = rdp_context_->autodetect->netCharAverageRTT;
+        if (avg > 0) {
+            return avg;
+        }
+        const UINT32 base = rdp_context_->autodetect->netCharBaseRTT;
+        if (base > 0) {
+            return base;
+        }
+    }
+    return baseline_rtt_ms_.load(std::memory_order_relaxed);
 }
 
 void RdpSession::NotifyConnecting(JNIEnv* env) {
