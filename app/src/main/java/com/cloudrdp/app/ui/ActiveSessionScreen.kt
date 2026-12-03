@@ -245,11 +245,31 @@ fun ActiveSessionScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     CircularProgressIndicator()
+                    val routeTag = if (sessionState.viaSshTunnel) " via SSH Tunnel" else ""
                     Text(
-                        text = "Negotiating NLA/TLS + RDPEGFX with ${sessionState.host}:${sessionState.port}...",
+                        text = "Negotiating NLA/TLS + RDPEGFX with ${sessionState.host}:${sessionState.port}$routeTag...",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
+            }
+        }
+
+        if (sessionState is RdpSessionState.Reconnecting) {
+            ComposeSurface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 24.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = Color(0xE61E293B),
+                border = BorderStroke(1.dp, Color(0xFFFBBF24)),
+            ) {
+                Text(
+                    text = "Network switched • Silent reconnect (${sessionState.attempt}/${sessionState.maxAttempts}) in ${sessionState.delayMs / 1000}s...",
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color(0xFFFBBF24),
+                )
             }
         }
     }
@@ -260,23 +280,17 @@ fun ActiveSessionScreen(
             onDismissRequest = { pendingCertificate.reject() },
             title = {
                 Text(
-                    text = if (cert.isChanged) {
-                        "SECURITY WARNING: Certificate Changed!"
-                    } else {
-                        "Verify Server TLS Certificate"
-                    },
-                    color = if (cert.isChanged) Color(0xFFF87171) else MaterialTheme.colorScheme.primary,
+                    text = "Trust On First Use (TOFU)",
+                    color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.Bold,
                 )
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (cert.isChanged) {
-                        Text(
-                            text = "The remote server's TLS certificate differs from the previously seen fingerprint. Possible MITM interception!",
-                            color = Color(0xFFFCA5A5),
-                        )
-                    }
+                    Text(
+                        text = "First connection to this host. Verify the SHA-256 fingerprint to pin it against future MITM attacks:",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     Text("Host: ${cert.host}:${cert.port}", fontFamily = FontFamily.Monospace)
                     Text("CN: ${cert.commonName}", fontFamily = FontFamily.Monospace)
                     Text("Issuer: ${cert.issuer}", fontFamily = FontFamily.Monospace)
@@ -289,15 +303,8 @@ fun ActiveSessionScreen(
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = { pendingCertificate.accept() },
-                    colors = if (cert.isChanged) {
-                        ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
-                    } else {
-                        ButtonDefaults.buttonColors()
-                    },
-                ) {
-                    Text(if (cert.isChanged) "Trust Anyway" else "Trust & Connect")
+                Button(onClick = { pendingCertificate.accept() }) {
+                    Text("Pin & Connect")
                 }
             },
             dismissButton = {

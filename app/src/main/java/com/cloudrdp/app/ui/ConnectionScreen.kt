@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
@@ -41,34 +43,164 @@ import androidx.compose.ui.unit.dp
 import com.cloudrdp.app.ResolutionPreset
 import com.cloudrdp.nativeengine.NativeEngineInfo
 import com.cloudrdp.nativeengine.RdpSessionState
+import com.cloudrdp.security.RdpSecurityPolicy
+import com.cloudrdp.security.ServerProfile
+import com.cloudrdp.security.ServerProfileSummary
+import com.cloudrdp.security.SshAuthMode
+import com.cloudrdp.security.SshTunnelConfig
+import java.util.UUID
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConnectionScreen(
     sessionState: RdpSessionState,
+    savedProfiles: List<ServerProfileSummary>,
+    uiNotice: String?,
     engineInfo: NativeEngineInfo?,
-    onConnect: (
-        host: String,
-        port: String,
-        username: String,
-        password: String,
-        domain: String,
-        preset: ResolutionPreset,
-        requireNla: Boolean,
-        allowLegacyTls: Boolean,
-    ) -> String?,
+    onClearNotice: () -> Unit,
+    onConnectSaved: (ServerProfileSummary) -> Unit,
+    onEditSaved: (ServerProfileSummary, (ServerProfile) -> Unit) -> Unit,
+    onDeleteSaved: (String) -> Unit,
+    onSaveProfile: (profile: ServerProfile, connectAfterSave: Boolean) -> Unit,
+    onQuickConnectEphemeral: (ServerProfile) -> Unit,
 ) {
+    var editingProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+    var displayName by rememberSaveable { mutableStateOf("") }
     var host by rememberSaveable { mutableStateOf("") }
     var port by rememberSaveable { mutableStateOf("3389") }
     var username by rememberSaveable { mutableStateOf("Administrator") }
-    // Strict Guardrail #4: Never persist plaintext password across process death
+    // Strict Guardrail #4: Never persist plaintext secrets in Bundle/SharedPreferences
     var password by remember { mutableStateOf("") }
     var domain by rememberSaveable { mutableStateOf("") }
     var selectedPreset by rememberSaveable { mutableStateOf(ResolutionPreset.HD_720P) }
+
     var requireNla by rememberSaveable { mutableStateOf(true) }
     var allowLegacyTls by rememberSaveable { mutableStateOf(false) }
+    var requireBiometric by rememberSaveable { mutableStateOf(false) }
+
+    // Built-in SSH Port-Forwarding Tunnel fields
+    var sshEnabled by rememberSaveable { mutableStateOf(false) }
+    var sshHost by rememberSaveable { mutableStateOf("") }
+    var sshPort by rememberSaveable { mutableStateOf("22") }
+    var sshUsername by rememberSaveable { mutableStateOf("ubuntu") }
+    var sshAuthMode by rememberSaveable { mutableStateOf(SshAuthMode.PRIVATE_KEY) }
+    var sshPassword by remember { mutableStateOf("") }
+    var sshPrivateKeyPem by remember { mutableStateOf("") }
+    var sshKeyPassphrase by remember { mutableStateOf("") }
+    var sshHostPin by rememberSaveable { mutableStateOf("") }
+
     var localValidationError by remember { mutableStateOf<String?>(null) }
     var showEngineDetails by rememberSaveable { mutableStateOf(false) }
+
+    fun populateForm(p: ServerProfile) {
+        editingProfileId = p.id
+        displayName = p.displayName
+        host = p.host
+        port = p.port.toString()
+        username = p.username
+        password = p.password
+        domain = p.domain
+        selectedPreset = ResolutionPreset.fromDimensions(p.desktopWidth, p.desktopHeight)
+        requireNla = p.policy.requireNla
+        allowLegacyTls = p.policy.allowLegacyTls
+        requireBiometric = p.policy.requireBiometricUnlock
+        sshEnabled = p.sshTunnel.enabled
+        sshHost = p.sshTunnel.sshHost
+        sshPort = p.sshTunnel.sshPort.toString()
+        sshUsername = p.sshTunnel.sshUsername
+        sshAuthMode = p.sshTunnel.authMode
+        sshPassword = p.sshTunnel.sshPassword
+        sshPrivateKeyPem = p.sshTunnel.sshPrivateKeyPem
+        sshKeyPassphrase = p.sshTunnel.sshKeyPassphrase
+        sshHostPin = p.sshTunnel.pinnedHostKeySha256
+        localValidationError = null
+    }
+
+    fun resetForm() {
+        editingProfileId = null
+        displayName = ""
+        host = ""
+        port = "3389"
+        username = "Administrator"
+        password = ""
+        domain = ""
+        requireNla = true
+        allowLegacyTls = false
+        requireBiometric = false
+        sshEnabled = false
+        sshHost = ""
+        sshPort = "22"
+        sshPassword = ""
+        sshPrivateKeyPem = ""
+        sshKeyPassphrase = ""
+        sshHostPin = ""
+        localValidationError = null
+    }
+
+    fun buildValidatedProfile(): ServerProfile? {
+        val trimmedHost = host.trim()
+        if (trimmedHost.isEmpty()) {
+            localValidationError = "Remote Windows host or IP is required."
+            return null
+        }
+        val parsedPort = port.trim().toIntOrNull()
+        if (parsedPort == null || parsedPort !in 1..65535) {
+            localValidationError = "RDP port must be between 1 and 65535."
+            return null
+        }
+        val parsedSshPort = sshPort.trim().toIntOrNull() ?: 22
+        if (sshEnabled) {
+            if (sshHost.isBlank() || sshUsername.isBlank()) {
+                localValidationError = "SSH bastion host and username are required when SSH tunneling is enabled."
+                return null
+            }
+            if (parsedSshPort !in 1..65535) {
+                localValidationError = "SSH port must be between 1 and 65535."
+                return null
+            }
+            if (sshAuthMode == SshAuthMode.PRIVATE_KEY && sshPrivateKeyPem.isBlank()) {
+                localValidationError = "Paste an OpenSSH/PEM private key or switch SSH auth to Password."
+                return null
+            }
+        }
+
+        val policy = runCatching {
+            RdpSecurityPolicy(
+                requireNla = requireNla,
+                allowLegacyTls = allowLegacyTls,
+                enforceTofuPinning = true,
+                requireBiometricUnlock = requireBiometric,
+            )
+        }.getOrElse { err ->
+            localValidationError = err.message
+            return null
+        }
+
+        localValidationError = null
+        return ServerProfile(
+            id = editingProfileId ?: UUID.randomUUID().toString(),
+            displayName = displayName.trim().ifEmpty { "${username.trim()}@$trimmedHost" },
+            host = trimmedHost,
+            port = parsedPort,
+            username = username.trim(),
+            password = password,
+            domain = domain.trim(),
+            desktopWidth = selectedPreset.width,
+            desktopHeight = selectedPreset.height,
+            policy = policy,
+            sshTunnel = SshTunnelConfig(
+                enabled = sshEnabled,
+                sshHost = sshHost.trim(),
+                sshPort = parsedSshPort,
+                sshUsername = sshUsername.trim(),
+                authMode = sshAuthMode,
+                sshPassword = if (sshAuthMode == SshAuthMode.PASSWORD) sshPassword else "",
+                sshPrivateKeyPem = if (sshAuthMode == SshAuthMode.PRIVATE_KEY) sshPrivateKeyPem.trim() else "",
+                sshKeyPassphrase = if (sshAuthMode == SshAuthMode.PRIVATE_KEY) sshKeyPassphrase else "",
+                pinnedHostKeySha256 = sshHostPin.trim(),
+            ),
+        )
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -90,31 +222,113 @@ fun ConnectionScreen(
                 color = MaterialTheme.colorScheme.primary,
             )
             Text(
-                text = "Direct NLA/TLS Windows Cloud Session • Zero-Copy Native Engine",
+                text = "Zero-Trust Keystore Vault • TOFU Pinning • SSH Tunnel • Hardware H.264",
                 style = MaterialTheme.typography.bodySmall,
             )
 
-            val bannerMessage = localValidationError ?: when (sessionState) {
-                is RdpSessionState.Error -> "Connection failed: ${sessionState.message} (0x${sessionState.errorCode.toUInt().toString(16)})"
+            val bannerMessage = localValidationError ?: uiNotice ?: when (sessionState) {
+                is RdpSessionState.Error -> "Session error: ${sessionState.message}"
                 is RdpSessionState.Disconnected -> "Disconnected: ${sessionState.reason}"
                 else -> null
             }
 
             if (bannerMessage != null) {
+                val isError = localValidationError != null || sessionState is RdpSessionState.Error
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF2D1218)),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isError) Color(0xFF2D1218) else Color(0xFF102A3A),
+                    ),
                 ) {
-                    Text(
-                        text = bannerMessage,
-                        modifier = Modifier.padding(12.dp),
-                        color = Color(0xFFFCA5A5),
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = bannerMessage,
+                            modifier = Modifier.weight(1f),
+                            color = if (isError) Color(0xFFFCA5A5) else Color(0xFF7DD3FC),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        if (uiNotice != null) {
+                            TextButton(onClick = onClearNotice) {
+                                Text("OK")
+                            }
+                        }
+                    }
                 }
             }
 
+            // 1. Saved Encrypted Keystore Vault Profiles
+            if (savedProfiles.isNotEmpty()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "Encrypted Vault Profiles (AES-256-GCM)",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        savedProfiles.forEach { item ->
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(containerColor = Color(0xFF0B1220)),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = item.displayName,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        text = "${item.username}@${item.host}:${item.port} (${item.desktopWidth}×${item.desktopHeight})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        if (item.requireNla) {
+                                            AssistChip(onClick = {}, label = { Text("NLA") })
+                                        }
+                                        if (item.sshEnabled) {
+                                            AssistChip(onClick = {}, label = { Text("SSH Tunnel") })
+                                        }
+                                        if (item.requireBiometricUnlock) {
+                                            AssistChip(onClick = {}, label = { Text("Biometric 🔒") })
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(onClick = { onConnectSaved(item) }) {
+                                            Text(if (item.requireBiometricUnlock) "Unlock & Connect" else "Connect")
+                                        }
+                                        OutlinedButton(onClick = {
+                                            onEditSaved(item) { decrypted -> populateForm(decrypted) }
+                                        }) {
+                                            Text("Edit")
+                                        }
+                                        TextButton(onClick = { onDeleteSaved(item.id) }) {
+                                            Text("Delete", color = Color(0xFFF87171))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. New / Edit Profile & Ephemeral Quick Connect Form
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -123,10 +337,30 @@ fun ConnectionScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text(
-                        text = "Windows Cloud Server",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (editingProfileId != null) "Edit Server Profile" else "New Cloud Server",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (editingProfileId != null) {
+                            TextButton(onClick = ::resetForm) {
+                                Text("New")
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = displayName,
+                        onValueChange = { displayName = it },
+                        label = { Text("Profile Label (optional)") },
+                        placeholder = { Text("AWS Windows DevBox") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
                     )
 
                     Row(
@@ -139,8 +373,8 @@ fun ConnectionScreen(
                                 host = it
                                 localValidationError = null
                             },
-                            label = { Text("Host / IP") },
-                            placeholder = { Text("20.10.20.30") },
+                            label = { Text("RDP Host / Private IP") },
+                            placeholder = { Text("10.0.1.25") },
                             singleLine = true,
                             modifier = Modifier.weight(0.72f),
                         )
@@ -160,7 +394,7 @@ fun ConnectionScreen(
                     OutlinedTextField(
                         value = username,
                         onValueChange = { username = it },
-                        label = { Text("Username") },
+                        label = { Text("Windows Username") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -168,7 +402,7 @@ fun ConnectionScreen(
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it },
-                        label = { Text("Password (in-memory only)") },
+                        label = { Text("Windows Password (Keystore AES-GCM)") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -183,13 +417,8 @@ fun ConnectionScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    Text(
-                        text = "Remote Viewport Resolution",
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    Text("Viewport Resolution", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ResolutionPreset.entries.forEach { preset ->
                             FilterChip(
                                 selected = selectedPreset == preset,
@@ -199,6 +428,7 @@ fun ConnectionScreen(
                         }
                     }
 
+                    // Zero-Trust Security Switches
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -206,18 +436,13 @@ fun ConnectionScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Enforce CredSSP / NLA", fontWeight = FontWeight.Medium)
-                            Text(
-                                "Recommended zero-trust pre-session auth",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+                            Text("Reject insecure pre-auth downgrades", style = MaterialTheme.typography.bodySmall)
                         }
                         Switch(
                             checked = requireNla,
                             onCheckedChange = { checked ->
                                 requireNla = checked
-                                if (!checked) {
-                                    allowLegacyTls = true
-                                }
+                                if (!checked) allowLegacyTls = true
                             },
                         )
                     }
@@ -228,20 +453,126 @@ fun ConnectionScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Allow Legacy TLS Fallback", fontWeight = FontWeight.Medium)
-                            Text(
-                                "Enable only if remote VM disables NLA",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+                            Text("Allow Legacy TLS", fontWeight = FontWeight.Medium)
+                            Text("Only if Windows VM disables NLA", style = MaterialTheme.typography.bodySmall)
                         }
                         Switch(
                             checked = allowLegacyTls,
                             onCheckedChange = { checked ->
                                 allowLegacyTls = checked
-                                if (!checked && !requireNla) {
-                                    requireNla = true
-                                }
+                                if (!checked && !requireNla) requireNla = true
                             },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Biometric Vault Lock", fontWeight = FontWeight.Medium)
+                            Text("Require fingerprint / face before decrypting", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = requireBiometric,
+                            onCheckedChange = { requireBiometric = it },
+                        )
+                    }
+
+                    // Built-in SSH Port-Forwarding Tunnel
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Built-in SSH Tunnel", fontWeight = FontWeight.Medium)
+                            Text("Forward 127.0.0.1:<ephemeral> -> remote:3389", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = sshEnabled,
+                            onCheckedChange = { sshEnabled = it },
+                        )
+                    }
+
+                    if (sshEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = sshHost,
+                                onValueChange = { sshHost = it },
+                                label = { Text("SSH Bastion Host") },
+                                singleLine = true,
+                                modifier = Modifier.weight(0.72f),
+                            )
+                            OutlinedTextField(
+                                value = sshPort,
+                                onValueChange = { sshPort = it },
+                                label = { Text("SSH Port") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(0.28f),
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = sshUsername,
+                            onValueChange = { sshUsername = it },
+                            label = { Text("SSH Username") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = sshAuthMode == SshAuthMode.PRIVATE_KEY,
+                                onClick = { sshAuthMode = SshAuthMode.PRIVATE_KEY },
+                                label = { Text("SSH Private Key") },
+                            )
+                            FilterChip(
+                                selected = sshAuthMode == SshAuthMode.PASSWORD,
+                                onClick = { sshAuthMode = SshAuthMode.PASSWORD },
+                                label = { Text("SSH Password") },
+                            )
+                        }
+
+                        if (sshAuthMode == SshAuthMode.PRIVATE_KEY) {
+                            OutlinedTextField(
+                                value = sshPrivateKeyPem,
+                                onValueChange = { sshPrivateKeyPem = it },
+                                label = { Text("PEM / OpenSSH Private Key (Keystore Encrypted)") },
+                                minLines = 3,
+                                maxLines = 6,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = sshKeyPassphrase,
+                                onValueChange = { sshKeyPassphrase = it },
+                                label = { Text("Key Passphrase (optional)") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            OutlinedTextField(
+                                value = sshPassword,
+                                onValueChange = { sshPassword = it },
+                                label = { Text("SSH Password (Keystore Encrypted)") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = sshHostPin,
+                            onValueChange = { sshHostPin = it },
+                            label = { Text("Pinned SSH Host Fingerprint (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
 
@@ -249,28 +580,46 @@ fun ConnectionScreen(
 
                     Button(
                         onClick = {
-                            val err = onConnect(
-                                host,
-                                port,
-                                username,
-                                password,
-                                domain,
-                                selectedPreset,
-                                requireNla,
-                                allowLegacyTls,
-                            )
-                            localValidationError = err
-                            if (err == null) {
-                                password = ""
-                            }
+                            val built = buildValidatedProfile() ?: return@Button
+                            onSaveProfile(built, true)
+                            resetForm()
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = "Connect to Windows VM",
+                            text = "Save to Vault & Connect",
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(vertical = 4.dp),
                         )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val built = buildValidatedProfile() ?: return@OutlinedButton
+                                onSaveProfile(built, false)
+                                resetForm()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Save Only")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val built = buildValidatedProfile() ?: return@OutlinedButton
+                                onQuickConnectEphemeral(built)
+                                password = ""
+                                sshPassword = ""
+                                sshPrivateKeyPem = ""
+                                sshKeyPassphrase = ""
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Quick Connect")
+                        }
                     }
                 }
             }

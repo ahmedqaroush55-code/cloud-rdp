@@ -115,8 +115,21 @@ class RdpSessionClient(
     private val _pendingCertificate = MutableStateFlow<PendingCertificatePrompt?>(null)
     val pendingCertificate: StateFlow<PendingCertificatePrompt?> = _pendingCertificate.asStateFlow()
 
+    private val _transportDropSignal = MutableSharedFlow<Pair<String, Int>>(
+        replay = 0,
+        extraBufferCapacity = 2,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val transportDropSignal: SharedFlow<Pair<String, Int>> = _transportDropSignal.asSharedFlow()
+
     @Volatile
     private var activeHandle: Long = 0L
+
+    @Volatile
+    private var activeSessionGeneration: Long = 0L
+
+    @Volatile
+    private var suppressDropEvents: Boolean = false
 
     @Volatile
     private var latestCodecSurface: Surface? = null
@@ -179,8 +192,22 @@ class RdpSessionClient(
         }
     }
 
-    fun connect(config: RdpConnectionConfig) {
-        _state.value = RdpSessionState.Connecting(config.host, config.port)
+    fun connect(
+        config: RdpConnectionConfig,
+        viaSshTunnel: Boolean = false,
+        preserveReconnectingUi: Boolean = false,
+        evaluateCertificate: (suspend (RdpCertificateInfo) -> CertificateGateDecision)? = null,
+        onFirstUseApproved: (suspend (RdpCertificateInfo) -> Unit)? = null,
+    ) {
+        suppressDropEvents = false
+        val generation = ++activeSessionGeneration
+        if (!preserveReconnectingUi) {
+            _state.value = RdpSessionState.Connecting(
+                host = config.logicalTargetHost,
+                port = config.logicalTargetPort,
+                viaSshTunnel = viaSshTunnel,
+            )
+        }
         _videoPipelineMode.value = VideoPipelineMode.SOFTWARE_FALLBACK
         resizeDebouncer.reset(config.desktopWidth, config.desktopHeight)
 
@@ -193,26 +220,41 @@ class RdpSessionClient(
 
             val listener = object : NativeRdpSessionListener {
                 override fun onConnecting() {
-                    _state.value = RdpSessionState.Connecting(config.host, config.port)
+                    if (generation != activeSessionGeneration) return
+                    if (_state.value !is RdpSessionState.Reconnecting) {
+                        _state.value = RdpSessionState.Connecting(
+                            host = config.logicalTargetHost,
+                            port = config.logicalTargetPort,
+                            viaSshTunnel = viaSshTunnel,
+                        )
+                    }
                 }
 
                 override fun onConnected(width: Int, height: Int) {
+                    if (generation != activeSessionGeneration) return
                     _state.value = RdpSessionState.Connected(width, height)
                 }
 
                 override fun onDisconnected(reason: String, errorCode: Int) {
+                    if (generation != activeSessionGeneration) return
                     _pendingCertificate.value?.reject()
                     _pendingCertificate.value = null
-                    _state.value = RdpSessionState.Disconnected(reason, errorCode)
+                    if (!suppressDropEvents) {
+                        _state.value = RdpSessionState.Disconnected(reason, errorCode)
+                    }
                 }
 
                 override fun onError(message: String, errorCode: Int) {
+                    if (generation != activeSessionGeneration) return
                     _pendingCertificate.value?.reject()
                     _pendingCertificate.value = null
-                    _state.value = RdpSessionState.Error(message, errorCode)
+                    if (!suppressDropEvents) {
+                        _transportDropSignal.tryEmit(message to errorCode)
+                    }
                 }
 
                 override fun onVideoModeChanged(hardwareH264: Boolean) {
+                    if (generation != activeSessionGeneration) return
                     _videoPipelineMode.value = if (hardwareH264) {
                         VideoPipelineMode.HARDWARE_H264_OES
                     } else {
@@ -221,10 +263,12 @@ class RdpSessionClient(
                 }
 
                 override fun onSoftwareFrameAvailable() {
+                    if (generation != activeSessionGeneration) return
                     _softwareFrameSignal.tryEmit(Unit)
                 }
 
                 override fun onRemoteClipboardText(utf8Text: String) {
+                    if (generation != activeSessionGeneration) return
                     if (_clipboardSyncEnabled.value && utf8Text.isNotEmpty()) {
                         lastRemoteClipEchoGuard = utf8Text
                         _remoteClipboardText.tryEmit(utf8Text)
@@ -241,23 +285,41 @@ class RdpSessionClient(
                     isChanged: Boolean,
                     oldFingerprint: String?,
                 ): Int {
+                    val certInfo = RdpCertificateInfo(
+                        host = config.logicalTargetHost,
+                        port = config.logicalTargetPort,
+                        commonName = commonName,
+                        subject = subject,
+                        issuer = issuer,
+                        sha256Fingerprint = fingerprint,
+                        isChanged = isChanged,
+                        oldFingerprint = oldFingerprint,
+                    )
+
+                    if (evaluateCertificate != null) {
+                        val gate = runBlocking { evaluateCertificate(certInfo) }
+                        when (gate) {
+                            is CertificateGateDecision.TrustedSilently -> return 1
+                            is CertificateGateDecision.AbortMitmDetected -> {
+                                suppressDropEvents = true
+                                return 0
+                            }
+                            is CertificateGateDecision.PromptUserFirstUse -> Unit
+                        }
+                    }
+
                     val deferred = CompletableDeferred<Boolean>()
                     val prompt = PendingCertificatePrompt(
-                        certificate = RdpCertificateInfo(
-                            host = host,
-                            port = port,
-                            commonName = commonName,
-                            subject = subject,
-                            issuer = issuer,
-                            sha256Fingerprint = fingerprint,
-                            isChanged = isChanged,
-                            oldFingerprint = oldFingerprint,
-                        ),
+                        certificate = certInfo,
                         decision = deferred,
                     )
                     _pendingCertificate.value = prompt
                     val approved = runBlocking {
-                        withTimeoutOrNull(60_000L) { deferred.await() } ?: false
+                        val ok = withTimeoutOrNull(60_000L) { deferred.await() } ?: false
+                        if (ok && onFirstUseApproved != null) {
+                            onFirstUseApproved(certInfo)
+                        }
+                        ok
                     }
                     if (_pendingCertificate.value === prompt) {
                         _pendingCertificate.value = null
@@ -268,7 +330,9 @@ class RdpSessionClient(
 
             val newHandle = FreeRdpBridge.startSession(listener, config, ioLane)
             if (newHandle == 0L) {
-                _state.value = RdpSessionState.Error("Failed to initialize FreeRDP session", -1)
+                if (!suppressDropEvents) {
+                    _transportDropSignal.tryEmit("Failed to initialize FreeRDP session" to -1)
+                }
                 return@trySend
             }
             activeHandle = newHandle
@@ -286,7 +350,41 @@ class RdpSessionClient(
         }
     }
 
+    fun markReconnecting(attempt: Int, maxAttempts: Int, delayMs: Long) {
+        suppressDropEvents = true
+        activeSessionGeneration++
+        _pendingCertificate.value?.reject()
+        _pendingCertificate.value = null
+        _state.value = RdpSessionState.Reconnecting(attempt, maxAttempts, delayMs)
+        commandChannel.trySend {
+            val handle = activeHandle
+            if (handle != 0L) {
+                activeHandle = 0L
+                FreeRdpBridge.requestDisconnect(handle, ioLane)
+                FreeRdpBridge.destroySession(handle, ioLane)
+            }
+        }
+    }
+
+    fun failTerminal(message: String, errorCode: Int) {
+        suppressDropEvents = true
+        activeSessionGeneration++
+        _pendingCertificate.value?.reject()
+        _pendingCertificate.value = null
+        _state.value = RdpSessionState.Error(message, errorCode)
+        commandChannel.trySend {
+            val handle = activeHandle
+            if (handle != 0L) {
+                activeHandle = 0L
+                FreeRdpBridge.requestDisconnect(handle, ioLane)
+                FreeRdpBridge.destroySession(handle, ioLane)
+            }
+        }
+    }
+
     fun disconnect() {
+        suppressDropEvents = true
+        activeSessionGeneration++
         _pendingCertificate.value?.reject()
         _pendingCertificate.value = null
         resizeDebouncer.reset()
@@ -343,19 +441,12 @@ class RdpSessionClient(
         }
     }
 
-    /**
-     * Invoked strictly on the OpenGL ES `GLThread` during software-fallback rendering.
-     */
     fun uploadSoftwareFrameOnGlThread(glTextureId: Int): Boolean {
         val handle = activeHandle
         if (handle == 0L) return false
         return FreeRdpBridge.uploadSoftwareFrameOnGlThread(handle, glTextureId)
     }
 
-    /**
-     * Debounces viewport size changes (screen rotation / IME open-close) by `300ms`
-     * before dispatching `DispClientContext->SendMonitorLayout` with even dimensions.
-     */
     fun onViewportResized(widthPx: Int, heightPx: Int) {
         if (_state.value is RdpSessionState.Connected) {
             resizeDebouncer.onViewportChanged(widthPx, heightPx)

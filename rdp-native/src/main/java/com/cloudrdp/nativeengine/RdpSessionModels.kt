@@ -15,7 +15,7 @@ object RdpPointerFlags {
 
     /**
      * Encodes a signed RDP wheel rotation step (`-255 .. +255`) using 9-bit two's complement
-     * per `MS-RDPBCGR 2.2.8.1.1.3.1.1.3` (`xf_client.c` convention).
+     * per `MS-RDPBCGR 2.2.8.1.1.3.1.1.3`.
      */
     fun encodeWheelFlags(horizontal: Boolean, deltaUnits: Int): Int {
         val axisFlag = if (horizontal) HWHEEL else WHEEL
@@ -24,7 +24,7 @@ object RdpPointerFlags {
             axisFlag or (clamped and 0x00FF)
         } else {
             val mag = (-clamped).coerceIn(1, 255)
-            axisFlag or WHEEL_NEGATIVE or ((0x0100 - mag) and 0x00FF)
+            axisFlag or WHEEL_NEGATIVE or ((0x100 - mag) and 0x00FF)
         }
     }
 }
@@ -51,11 +51,16 @@ enum class VideoPipelineMode {
 
 /**
  * Ephemeral in-memory RDP session configuration.
- * Passwords are held in a mutable [CharArray] and wiped immediately after native handoff.
+ *
+ * When connecting through a local SSH port-forwarding tunnel (`127.0.0.1:<ephemeral>`),
+ * [host] / [port] hold the local loopback socket while [logicalTargetHost] / [logicalTargetPort]
+ * identify the true remote Windows server for TOFU certificate pinning.
  */
 class RdpConnectionConfig(
     val host: String,
     val port: Int = 3389,
+    val logicalTargetHost: String = host,
+    val logicalTargetPort: Int = port,
     val username: String,
     val password: CharArray,
     val domain: String = "",
@@ -81,10 +86,20 @@ data class RdpCertificateInfo(
     val oldFingerprint: String?,
 )
 
+sealed interface CertificateGateDecision {
+    data object TrustedSilently : CertificateGateDecision
+    data object PromptUserFirstUse : CertificateGateDecision
+    data class AbortMitmDetected(
+        val pinnedFingerprint: String,
+        val presentedFingerprint: String,
+    ) : CertificateGateDecision
+}
+
 sealed interface RdpSessionState {
     data object Idle : RdpSessionState
-    data class Connecting(val host: String, val port: Int) : RdpSessionState
+    data class Connecting(val host: String, val port: Int, val viaSshTunnel: Boolean = false) : RdpSessionState
     data class Connected(val desktopWidth: Int, val desktopHeight: Int) : RdpSessionState
+    data class Reconnecting(val attempt: Int, val maxAttempts: Int, val delayMs: Long) : RdpSessionState
     data class Disconnected(val reason: String, val errorCode: Int) : RdpSessionState
     data class Error(val message: String, val errorCode: Int) : RdpSessionState
 }

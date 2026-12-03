@@ -2,30 +2,30 @@
 
 Lightweight, ultra-low-latency, touch-first Android RDP client tailored for controlling cloud Windows servers directly from a smartphone.
 
-## Architecture & Modules
+## Modular Architecture
 
 ```text
-/app                  -> Jetpack Compose UI (Server List, Settings, Session Screen, Floating Toolbar)
-/rdp-native           -> CMake, FreeRDP 3.x integration, JNI bridge, AMediaCodec H.264 pipeline
-/input-engine         -> Deterministic Gesture State Machine, Mouse Acceleration, Raw XT Scancode mapper
-/security-net         -> Android Keystore AES/GCM vault, Biometric lock, TOFU cert pinning, SSH Tunneling
+/app                  -> Jetpack Compose UI (Vault Server List, SSH Profile Editor, Session Overlay, Draggable Scancode Toolbar, HUD)
+/rdp-native           -> CMake, FreeRDP 3.34.1 NDK integration, JNI bridge, Zero-Copy AMediaCodec H.264 -> OpenGL OES, DISP, CLIPRDR
+/input-engine         -> Pure Kotlin Gesture State Machine, Quadratic Mouse Acceleration, GPU Zoom/Pan Matrix, Sticky Raw XT Scancodes
+/security-net         -> Android Keystore AES-256-GCM Vault, BiometricPrompt lock, TOFU SHA-256 Cert Pinning, sshj Tunneling, Auto-Reconnect
 ```
 
-## Tech Stack & Guardrails
-- **Platform:** Android Native (`minSdk = 26`, `targetSdk = 35`, primary ABI: `arm64-v8a`, 16KB page-aligned ELFs).
-- **RDP Core:** FreeRDP 3.x (`libfreerdp3`, `libfreerdp-client3`, `libwinpr3`) + OpenSSL 3.5 + OpenH264 2.6 + NDK `AMediaCodec`.
-- **Zero Main-Thread I/O/JNI:** All JNI calls and FreeRDP event loops execute strictly off the Android Main Thread.
-- **Zero-Copy Video:** Hardware `AMediaCodec` rendering directly to `ANativeWindow` / OpenGL ES `GL_TEXTURE_EXTERNAL_OES`.
-- **Zero-Trust Storage:** Credentials encrypted via Android Keystore (`AES/GCM/NoPadding`).
+## Key Capabilities & Strict Guardrails
+- **Target Platform:** Android Native (`minSdk = 26`, `targetSdk = 35`, `arm64-v8a`, 16KB ELF page alignment).
+- **Zero-Copy Hardware Video:** `MS-RDPEGFX` (`AVC420` / `AVC444`) piped straight to NDK `AMediaCodec` (`video/avc`) rendering onto an OpenGL ES `GL_TEXTURE_EXTERNAL_OES` `SurfaceTexture`, with automatic `GL_TEXTURE_2D` fallback for RemoteFX / Software GDI and a 2-frame cellular stale-drop policy.
+- **Dynamic Channels:** `DISP` auto-resize (`300ms` debounce, multiple-of-2 alignment) on screen rotation / IME toggle, and bidirectional `CLIPRDR` UTF-8 sync with a 1-tap privacy pause toggle.
+- **Precision Input State Machine:** Trackpad (`1:1` sub-pixel remainder accumulators + `3.5x` quadratic flick curve) & Direct Touch (`inverseZoomMatrix`), `1.0x..4.0x` GPU pinch-zoom, double-tap hold drag-and-drop, 2-finger smooth scroll, 3-finger keyboard toggle, optional Magnifier Loupe, and `OFF -> ARMED -> LOCKED` sticky raw XT scancode modifiers.
+- **Zero-Trust Security:** `AES/GCM/NoPadding` encrypted vault via `AndroidKeyStore`, optional `BiometricPrompt` gate, `TOFU` SHA-256 certificate pinning with immediate MITM abort, built-in `sshj` port forwarding (`127.0.0.1:<ephemeral> -> remote:3389`), and `ConnectivityManager` silent exponential-backoff reconnect (`1s, 2s, 4s`, max 3 retries).
 
-## Building Locally
+## Reproducible Local Build
 
-1. Cross-compile native dependencies (`OpenSSL`, `OpenH264`, `FreeRDP 3.x`) for `arm64-v8a`:
-   ```bash
-   ./scripts/build-freerdp-android.sh
-   ```
-2. Run JVM unit tests and build the debug APK:
-   ```bash
-   ./gradlew testDebugUnitTest assembleDebug
-   ```
-   Output APK: `app/build/outputs/apk/debug/app-debug.apk`
+```bash
+# 1. Cross-compile OpenSSL 3.5.9 + OpenH264 2.6.0 + FreeRDP 3.34.1 for arm64-v8a (cached)
+./scripts/build-freerdp-android.sh
+
+# 2. Run all JVM unit tests and build the debug APK
+./gradlew testDebugUnitTest assembleDebug
+```
+
+Output APK: `app/build/outputs/apk/debug/app-debug.apk`
