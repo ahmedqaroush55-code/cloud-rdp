@@ -60,6 +60,8 @@ set_target_properties(freerdp_client3 PROPERTIES
 add_library(rdp-native SHARED
     rdp_jni_bridge.cpp
     rdp_session.cpp
+    h264_hw_decoder.cpp
+    rdp_cliprdr.cpp
 )
 
 find_library(android-lib android REQUIRED)

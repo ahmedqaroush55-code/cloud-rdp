@@ -1,3 +1,4 @@
+#include <GLES2/gl2.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
@@ -48,10 +49,6 @@ std::string JStringToStdString(JNIEnv* env, jstring jstr) {
     return result;
 }
 
-/**
- * Converts a UTF-16 jcharArray directly into a UTF-8 std::string without creating
- * an immutable Java String on the managed heap.
- */
 std::string JCharArrayToUtf8(JNIEnv* env, jcharArray arr) {
     if (env == nullptr || arr == nullptr) {
         return {};
@@ -236,6 +233,36 @@ Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeDestroySession(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeAttachCodecSurface(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong handle,
+    jobject codec_surface) {
+    auto session = LookupSession(handle);
+    if (session == nullptr) {
+        return;
+    }
+    if (codec_surface == nullptr) {
+        session->DetachCodecSurface();
+        return;
+    }
+    ANativeWindow* window = ANativeWindow_fromSurface(env, codec_surface);
+    if (window != nullptr) {
+        session->AttachCodecSurface(window);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeDetachCodecSurface(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle) {
+    if (auto session = LookupSession(handle)) {
+        session->DetachCodecSurface();
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeAttachSurface(
     JNIEnv* env,
     jobject /*thiz*/,
@@ -263,6 +290,22 @@ Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeDetachSurface(
     if (auto session = LookupSession(handle)) {
         session->DetachSurface();
     }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeUploadSoftwareFrameToGl(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle,
+    jint tex_id) {
+    if (auto session = LookupSession(handle)) {
+        int32_t w = 0;
+        int32_t h = 0;
+        return session->UploadSoftwareFrameToGlTexture(static_cast<GLuint>(tex_id), &w, &h)
+                   ? JNI_TRUE
+                   : JNI_FALSE;
+    }
+    return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -309,6 +352,42 @@ Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeSendUnicodeKey(
     }
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeRequestDisplayResize(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle,
+    jint width,
+    jint height) {
+    if (auto session = LookupSession(handle)) {
+        session->EnqueueDisplayResize(
+            static_cast<uint32_t>(width > 0 ? width : 1280),
+            static_cast<uint32_t>(height > 0 ? height : 720));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativePushClipboardUtf8(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong handle,
+    jstring utf8_text) {
+    if (auto session = LookupSession(handle)) {
+        session->EnqueueClientClipboardText(JStringToStdString(env, utf8_text));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeSetClipboardSyncEnabled(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle,
+    jboolean enabled) {
+    if (auto session = LookupSession(handle)) {
+        session->SetClipboardSyncEnabled(enabled == JNI_TRUE);
+    }
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeGetRenderedFrames(
     JNIEnv* /*env*/,
@@ -316,6 +395,17 @@ Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeGetRenderedFrames(
     jlong handle) {
     if (auto session = LookupSession(handle)) {
         return static_cast<jint>(session->GetRenderedFrames());
+    }
+    return 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeGetDroppedFrames(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle) {
+    if (auto session = LookupSession(handle)) {
+        return static_cast<jint>(session->GetDroppedFrames());
     }
     return 0;
 }

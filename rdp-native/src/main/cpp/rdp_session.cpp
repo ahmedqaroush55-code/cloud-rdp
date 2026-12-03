@@ -9,10 +9,14 @@
 
 extern "C" {
 #include <freerdp/channels/channels.h>
+#include <freerdp/channels/cliprdr.h>
+#include <freerdp/channels/disp.h>
+#include <freerdp/channels/rdpgfx.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/codec/color.h>
 #include <freerdp/error.h>
 #include <freerdp/gdi/gdi.h>
+#include <freerdp/gdi/gfx.h>
 #include <freerdp/input.h>
 #include <freerdp/settings.h>
 #include <openssl/crypto.h>
@@ -43,9 +47,107 @@ RdpSession* GetSession(freerdp* instance) noexcept {
     return GetSession(instance->context);
 }
 
+RdpSession* GetSessionFromGfx(RdpgfxClientContext* gfx) noexcept {
+    if (gfx == nullptr || gfx->custom == nullptr) {
+        return nullptr;
+    }
+    auto* gdi = static_cast<rdpGdi*>(gfx->custom);
+    return GetSession(gdi->context);
+}
+
 uint32_t AlignEvenDimension(uint32_t value, uint32_t min_val, uint32_t max_val) noexcept {
     const uint32_t clamped = std::clamp(value, min_val, max_val);
     return (clamped & ~1U);
+}
+
+class ScopedThreadJniEnv {
+public:
+    explicit ScopedThreadJniEnv(JavaVM* vm) : vm_(vm) {
+        if (vm_ == nullptr) {
+            return;
+        }
+        const jint status = vm_->GetEnv(reinterpret_cast<void**>(&env_), JNI_VERSION_1_6);
+        if (status == JNI_EDETACHED) {
+            JavaVMAttachArgs args{JNI_VERSION_1_6, const_cast<char*>("FreeRdpWorker"), nullptr};
+            if (vm_->AttachCurrentThread(&env_, &args) == JNI_OK) {
+                attached_here_ = true;
+            }
+        }
+    }
+
+    ~ScopedThreadJniEnv() {
+        if (attached_here_ && vm_ != nullptr) {
+            vm_->DetachCurrentThread();
+        }
+    }
+
+    JNIEnv* env() const noexcept { return env_; }
+
+private:
+    JavaVM* vm_ = nullptr;
+    JNIEnv* env_ = nullptr;
+    bool attached_here_ = false;
+};
+
+void ClearPendingException(JNIEnv* env) {
+    if (env != nullptr && env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+}
+
+extern "C" void CallbackChannelConnected(void* context, const ChannelConnectedEventArgs* e) {
+    auto* rdp_ctx = static_cast<rdpContext*>(context);
+    auto* session = GetSession(rdp_ctx);
+    if (session != nullptr && e != nullptr) {
+        session->OnChannelConnected(rdp_ctx, e);
+    }
+}
+
+extern "C" void CallbackChannelDisconnected(void* context, const ChannelDisconnectedEventArgs* e) {
+    auto* rdp_ctx = static_cast<rdpContext*>(context);
+    auto* session = GetSession(rdp_ctx);
+    if (session != nullptr && e != nullptr) {
+        session->OnChannelDisconnected(rdp_ctx, e);
+    }
+}
+
+extern "C" UINT CallbackGfxOpen(
+    RdpgfxClientContext* gfx,
+    BOOL* do_caps_advertise,
+    BOOL* do_frame_acks) {
+    auto* session = GetSessionFromGfx(gfx);
+    return session != nullptr
+               ? session->OnGfxOpen(gfx, do_caps_advertise, do_frame_acks)
+               : CHANNEL_RC_OK;
+}
+
+extern "C" UINT CallbackGfxResetGraphics(
+    RdpgfxClientContext* gfx,
+    const RDPGFX_RESET_GRAPHICS_PDU* pdu) {
+    auto* session = GetSessionFromGfx(gfx);
+    return session != nullptr ? session->OnGfxResetGraphics(gfx, pdu) : CHANNEL_RC_OK;
+}
+
+extern "C" UINT CallbackGfxStartFrame(
+    RdpgfxClientContext* gfx,
+    const RDPGFX_START_FRAME_PDU* pdu) {
+    auto* session = GetSessionFromGfx(gfx);
+    return session != nullptr ? session->OnGfxStartFrame(gfx, pdu) : CHANNEL_RC_OK;
+}
+
+extern "C" UINT CallbackGfxSurfaceCommand(
+    RdpgfxClientContext* gfx,
+    const RDPGFX_SURFACE_COMMAND* cmd) {
+    auto* session = GetSessionFromGfx(gfx);
+    return session != nullptr ? session->OnGfxSurfaceCommand(gfx, cmd) : CHANNEL_RC_OK;
+}
+
+extern "C" UINT CallbackGfxEndFrame(
+    RdpgfxClientContext* gfx,
+    const RDPGFX_END_FRAME_PDU* pdu) {
+    auto* session = GetSessionFromGfx(gfx);
+    return session != nullptr ? session->OnGfxEndFrame(gfx, pdu) : CHANNEL_RC_OK;
 }
 
 extern "C" BOOL CallbackClientNew(freerdp* instance, rdpContext* context) {
@@ -119,42 +221,6 @@ extern "C" BOOL CallbackDesktopResize(rdpContext* context) {
     return (s != nullptr && s->OnDesktopResize(context)) ? TRUE : FALSE;
 }
 
-class ScopedThreadJniEnv {
-public:
-    explicit ScopedThreadJniEnv(JavaVM* vm) : vm_(vm) {
-        if (vm_ == nullptr) {
-            return;
-        }
-        const jint status = vm_->GetEnv(reinterpret_cast<void**>(&env_), JNI_VERSION_1_6);
-        if (status == JNI_EDETACHED) {
-            JavaVMAttachArgs args{JNI_VERSION_1_6, const_cast<char*>("FreeRdpWorker"), nullptr};
-            if (vm_->AttachCurrentThread(&env_, &args) == JNI_OK) {
-                attached_here_ = true;
-            }
-        }
-    }
-
-    ~ScopedThreadJniEnv() {
-        if (attached_here_ && vm_ != nullptr) {
-            vm_->DetachCurrentThread();
-        }
-    }
-
-    JNIEnv* env() const noexcept { return env_; }
-
-private:
-    JavaVM* vm_ = nullptr;
-    JNIEnv* env_ = nullptr;
-    bool attached_here_ = false;
-};
-
-void ClearPendingException(JNIEnv* env) {
-    if (env != nullptr && env->ExceptionCheck()) {
-        env->ExceptionDescribe();
-        env->ExceptionClear();
-    }
-}
-
 }  // namespace
 
 RdpSessionConfig::~RdpSessionConfig() {
@@ -181,6 +247,10 @@ RdpSession::RdpSession(JavaVM* vm, JNIEnv* env, jobject listener, RdpSessionConf
                 cls,
                 "onVerifyCertificate",
                 "(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)I");
+            mid_on_video_mode_changed_ = env->GetMethodID(cls, "onVideoModeChanged", "(Z)V");
+            mid_on_sw_frame_available_ = env->GetMethodID(cls, "onSoftwareFrameAvailable", "()V");
+            mid_on_remote_clipboard_ =
+                env->GetMethodID(cls, "onRemoteClipboardText", "(Ljava/lang/String;)V");
             env->DeleteLocalRef(cls);
         }
         ClearPendingException(env);
@@ -189,6 +259,9 @@ RdpSession::RdpSession(JavaVM* vm, JNIEnv* env, jobject listener, RdpSessionConf
     if (!config_.files_dir.empty()) {
         setenv("HOME", config_.files_dir.c_str(), 1);
     }
+
+    cliprdr_handler_ = std::make_unique<CliprdrHandler>(
+        [this](const std::string& utf8_text) { NotifyRemoteClipboardText(utf8_text); });
 
     wake_event_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 }
@@ -250,6 +323,7 @@ void RdpSession::Shutdown() {
     if (worker_thread_.joinable()) {
         worker_thread_.join();
     }
+    DetachCodecSurface();
     DetachSurface();
     if (rdp_context_ != nullptr) {
         freerdp_client_context_free(rdp_context_);
@@ -257,9 +331,23 @@ void RdpSession::Shutdown() {
     }
 }
 
+void RdpSession::AttachCodecSurface(ANativeWindow* codec_window) {
+    hw_decoder_.SetOutputWindow(codec_window);
+    if (wake_event_ != nullptr) {
+        SetEvent(wake_event_);
+    }
+}
+
+void RdpSession::DetachCodecSurface() {
+    hw_decoder_.ClearOutputWindow();
+}
+
 void RdpSession::AttachSurface(ANativeWindow* window) {
     std::lock_guard<std::mutex> lock(surface_mutex_);
     if (native_window_ == window) {
+        if (window != nullptr) {
+            ANativeWindow_release(window);
+        }
         return;
     }
     if (native_window_ != nullptr) {
@@ -295,22 +383,83 @@ void RdpSession::DetachSurface() {
     }
 }
 
+bool RdpSession::UploadSoftwareFrameToGlTexture(
+    GLuint tex_id,
+    int32_t* out_width,
+    int32_t* out_height) {
+    std::lock_guard<std::mutex> lock(sw_buffer_mutex_);
+    if (out_width != nullptr) {
+        *out_width = sw_width_;
+    }
+    if (out_height != nullptr) {
+        *out_height = sw_height_;
+    }
+    if (tex_id == 0 || sw_rgba_buffer_.empty() || sw_width_ <= 0 || sw_height_ <= 0) {
+        return false;
+    }
+
+    glBindTexture(GL_TEXTURE_2D, tex_id);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    if (sw_gl_tex_width_ != sw_width_ || sw_gl_tex_height_ != sw_height_) {
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA,
+            sw_width_,
+            sw_height_,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            sw_rgba_buffer_.data());
+        sw_gl_tex_width_ = sw_width_;
+        sw_gl_tex_height_ = sw_height_;
+        sw_frame_dirty_ = false;
+        sw_dirty_y1_ = 0;
+        sw_dirty_y2_ = 0;
+        return true;
+    }
+
+    if (sw_frame_dirty_) {
+        const int32_t y1 = std::clamp(sw_dirty_y1_, 0, sw_height_);
+        const int32_t y2 = std::clamp(sw_dirty_y2_, y1, sw_height_);
+        const int32_t rows = y2 - y1;
+        if (rows > 0) {
+            const size_t byte_offset =
+                static_cast<size_t>(y1) * static_cast<size_t>(sw_width_) * 4ULL;
+            glTexSubImage2D(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                y1,
+                sw_width_,
+                rows,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                sw_rgba_buffer_.data() + byte_offset);
+        }
+        sw_frame_dirty_ = false;
+        sw_dirty_y1_ = sw_height_;
+        sw_dirty_y2_ = 0;
+    }
+    return true;
+}
+
 void RdpSession::EnqueueMouseEvent(uint16_t flags, uint16_t x, uint16_t y) {
     if (stop_requested_.load(std::memory_order_acquire)) {
         return;
     }
     {
-        std::lock_guard<std::mutex> lock(input_mutex_);
-        // Coalesce consecutive pure mouse move events to prevent cellular queue buildup
-        if (flags == PTR_FLAGS_MOVE && !input_queue_.empty()) {
-            auto& tail = input_queue_.back();
-            if (tail.type == InputType::MOUSE && tail.flags == PTR_FLAGS_MOVE) {
+        std::lock_guard<std::mutex> lock(action_mutex_);
+        if (flags == PTR_FLAGS_MOVE && !action_queue_.empty()) {
+            auto& tail = action_queue_.back();
+            if (tail.type == QueuedActionType::MOUSE && tail.flags == PTR_FLAGS_MOVE) {
                 tail.param1 = x;
                 tail.param2 = y;
                 return;
             }
         }
-        input_queue_.push_back(QueuedInputEvent{InputType::MOUSE, flags, x, y});
+        action_queue_.push_back(QueuedAction{QueuedActionType::MOUSE, flags, x, y, {}});
     }
     if (wake_event_ != nullptr) {
         SetEvent(wake_event_);
@@ -322,8 +471,8 @@ void RdpSession::EnqueueKeyboardScancode(uint16_t flags, uint8_t scancode) {
         return;
     }
     {
-        std::lock_guard<std::mutex> lock(input_mutex_);
-        input_queue_.push_back(QueuedInputEvent{InputType::SCANCODE, flags, scancode, 0});
+        std::lock_guard<std::mutex> lock(action_mutex_);
+        action_queue_.push_back(QueuedAction{QueuedActionType::SCANCODE, flags, scancode, 0, {}});
     }
     if (wake_event_ != nullptr) {
         SetEvent(wake_event_);
@@ -335,11 +484,55 @@ void RdpSession::EnqueueUnicodeKey(uint16_t flags, uint16_t utf16_code) {
         return;
     }
     {
-        std::lock_guard<std::mutex> lock(input_mutex_);
-        input_queue_.push_back(QueuedInputEvent{InputType::UNICODE_CHAR, flags, utf16_code, 0});
+        std::lock_guard<std::mutex> lock(action_mutex_);
+        action_queue_.push_back(
+            QueuedAction{QueuedActionType::UNICODE_CHAR, flags, utf16_code, 0, {}});
     }
     if (wake_event_ != nullptr) {
         SetEvent(wake_event_);
+    }
+}
+
+void RdpSession::EnqueueDisplayResize(uint32_t width, uint32_t height) {
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uint32_t aligned_w = AlignEvenDimension(width, 320U, 4096U);
+    const uint32_t aligned_h = AlignEvenDimension(height, 240U, 4096U);
+    {
+        std::lock_guard<std::mutex> lock(action_mutex_);
+        // Coalesce consecutive resize actions
+        if (!action_queue_.empty() &&
+            action_queue_.back().type == QueuedActionType::DISPLAY_RESIZE) {
+            action_queue_.back().param1 = aligned_w;
+            action_queue_.back().param2 = aligned_h;
+        } else {
+            action_queue_.push_back(
+                QueuedAction{QueuedActionType::DISPLAY_RESIZE, 0, aligned_w, aligned_h, {}});
+        }
+    }
+    if (wake_event_ != nullptr) {
+        SetEvent(wake_event_);
+    }
+}
+
+void RdpSession::EnqueueClientClipboardText(std::string utf8_text) {
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(action_mutex_);
+        action_queue_.push_back(
+            QueuedAction{QueuedActionType::CLIPBOARD_TEXT, 0, 0, 0, std::move(utf8_text)});
+    }
+    if (wake_event_ != nullptr) {
+        SetEvent(wake_event_);
+    }
+}
+
+void RdpSession::SetClipboardSyncEnabled(bool enabled) noexcept {
+    if (cliprdr_handler_ != nullptr) {
+        cliprdr_handler_->SetSyncEnabled(enabled);
     }
 }
 
@@ -368,7 +561,6 @@ bool RdpSession::OnPreConnect(freerdp* instance) {
         return false;
     }
 
-    // Wipe plaintext copy from our config struct once copied into FreeRDP's internal settings
     if (!config_.password.empty()) {
         OPENSSL_cleanse(config_.password.data(), config_.password.size());
         config_.password.clear();
@@ -378,7 +570,7 @@ bool RdpSession::OnPreConnect(freerdp* instance) {
     freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, config_.desktop_height);
     freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32);
 
-    // Strict NLA / TLS security policy (never allow classic RC4 RDP security)
+    // Zero-trust NLA / TLS security policy
     freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, config_.require_nla ? TRUE : FALSE);
     freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, config_.allow_legacy_tls ? TRUE : FALSE);
     freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, FALSE);
@@ -386,7 +578,11 @@ bool RdpSession::OnPreConnect(freerdp* instance) {
     freerdp_settings_set_bool(settings, FreeRDP_IgnoreCertificate, FALSE);
     freerdp_settings_set_bool(settings, FreeRDP_AutoAcceptCertificate, FALSE);
 
-    // Phase 2 Software / RemoteFX / NSCodec pipeline onto ANativeWindow
+    // Phase 3: Enable MS-RDPEGFX + H.264 / AVC444 with automatic RemoteFX / Software fallback
+    freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_GfxH264, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444v2, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_SoftwareGdi, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_NSCodec, TRUE);
@@ -397,18 +593,191 @@ bool RdpSession::OnPreConnect(freerdp* instance) {
     freerdp_settings_set_bool(settings, FreeRDP_BitmapCacheEnabled, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_CompressionEnabled, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE);
-    freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, FALSE);
 
-    PubSub_SubscribeChannelConnected(
-        instance->context->pubSub, freerdp_client_OnChannelConnectedEventHandler);
-    PubSub_SubscribeChannelDisconnected(
-        instance->context->pubSub, freerdp_client_OnChannelDisconnectedEventHandler);
+    // Phase 3 Virtual Channels: DISP (Dynamic Display Resize) & CLIPRDR (UTF-8 Clipboard)
+    freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_DynamicResolutionUpdate, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_RedirectClipboard, TRUE);
+
+    PubSub_SubscribeChannelConnected(instance->context->pubSub, CallbackChannelConnected);
+    PubSub_SubscribeChannelDisconnected(instance->context->pubSub, CallbackChannelDisconnected);
 
     return true;
 }
 
+void RdpSession::OnChannelConnected(rdpContext* context, const ChannelConnectedEventArgs* e) {
+    if (std::strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0) {
+        // Initialize standard GDI surface tracking & fallback decoders first
+        freerdp_client_OnChannelConnectedEventHandler(context, e);
+        auto* gfx = reinterpret_cast<RdpgfxClientContext*>(e->pInterface);
+        if (gfx != nullptr) {
+            orig_gfx_on_open_ = gfx->OnOpen;
+            orig_gfx_reset_graphics_ = gfx->ResetGraphics;
+            orig_gfx_start_frame_ = gfx->StartFrame;
+            orig_gfx_surface_command_ = gfx->SurfaceCommand;
+            orig_gfx_end_frame_ = gfx->EndFrame;
+
+            gfx->OnOpen = CallbackGfxOpen;
+            gfx->ResetGraphics = CallbackGfxResetGraphics;
+            gfx->StartFrame = CallbackGfxStartFrame;
+            gfx->SurfaceCommand = CallbackGfxSurfaceCommand;
+            gfx->EndFrame = CallbackGfxEndFrame;
+            __android_log_print(ANDROID_LOG_INFO, kTag, "MS-RDPEGFX channel hooked for AMediaCodec H.264");
+        }
+    } else if (std::strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0) {
+        disp_context_ = reinterpret_cast<DispClientContext*>(e->pInterface);
+        __android_log_print(ANDROID_LOG_INFO, kTag, "DISP dynamic resize channel connected");
+    } else if (std::strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
+        if (cliprdr_handler_ != nullptr) {
+            cliprdr_handler_->AttachChannel(reinterpret_cast<CliprdrClientContext*>(e->pInterface));
+            __android_log_print(ANDROID_LOG_INFO, kTag, "CLIPRDR clipboard channel connected");
+        }
+    } else {
+        freerdp_client_OnChannelConnectedEventHandler(context, e);
+    }
+}
+
+void RdpSession::OnChannelDisconnected(rdpContext* context, const ChannelDisconnectedEventArgs* e) {
+    if (std::strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0) {
+        disp_context_ = nullptr;
+    } else if (std::strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
+        if (cliprdr_handler_ != nullptr) {
+            cliprdr_handler_->DetachChannel(reinterpret_cast<CliprdrClientContext*>(e->pInterface));
+        }
+    } else {
+        freerdp_client_OnChannelDisconnectedEventHandler(context, e);
+    }
+}
+
+UINT RdpSession::OnGfxOpen(
+    RdpgfxClientContext* gfx,
+    BOOL* do_caps_advertise,
+    BOOL* do_frame_acks) {
+    UINT rc = CHANNEL_RC_OK;
+    if (orig_gfx_on_open_ != nullptr) {
+        rc = orig_gfx_on_open_(gfx, do_caps_advertise, do_frame_acks);
+    }
+    if (do_caps_advertise != nullptr) {
+        *do_caps_advertise = TRUE;
+    }
+    // We emit FrameAcknowledge ourselves in OnGfxEndFrame with AMediaCodec queue depth pacing
+    if (do_frame_acks != nullptr) {
+        *do_frame_acks = FALSE;
+    }
+    return rc;
+}
+
+UINT RdpSession::OnGfxResetGraphics(
+    RdpgfxClientContext* gfx,
+    const RDPGFX_RESET_GRAPHICS_PDU* pdu) {
+    hw_decoder_.Reset();
+    UINT rc = CHANNEL_RC_OK;
+    if (orig_gfx_reset_graphics_ != nullptr) {
+        rc = orig_gfx_reset_graphics_(gfx, pdu);
+    }
+    if (pdu != nullptr) {
+        ScopedThreadJniEnv scoped_env(vm_);
+        NotifyConnected(
+            scoped_env.env(),
+            static_cast<int32_t>(pdu->width),
+            static_cast<int32_t>(pdu->height));
+    }
+    return rc;
+}
+
+UINT RdpSession::OnGfxStartFrame(
+    RdpgfxClientContext* gfx,
+    const RDPGFX_START_FRAME_PDU* pdu) {
+    frame_used_software_gfx_ = false;
+    if (orig_gfx_start_frame_ != nullptr) {
+        return orig_gfx_start_frame_(gfx, pdu);
+    }
+    return CHANNEL_RC_OK;
+}
+
+UINT RdpSession::OnGfxSurfaceCommand(
+    RdpgfxClientContext* gfx,
+    const RDPGFX_SURFACE_COMMAND* cmd) {
+    if (gfx == nullptr || cmd == nullptr) {
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    uint32_t surf_w = config_.desktop_width;
+    uint32_t surf_h = config_.desktop_height;
+    if (gfx->GetSurfaceData != nullptr) {
+        auto* surf = static_cast<gdiGfxSurface*>(
+            gfx->GetSurfaceData(gfx, static_cast<UINT16>(cmd->surfaceId & 0xFFFFU)));
+        if (surf != nullptr && surf->width > 0 && surf->height > 0) {
+            surf_w = surf->width;
+            surf_h = surf->height;
+        }
+    }
+
+    if (cmd->codecId == RDPGFX_CODECID_AVC420 && cmd->extra != nullptr) {
+        const auto* bs = static_cast<const RDPGFX_AVC420_BITMAP_STREAM*>(cmd->extra);
+        if (hw_decoder_.SubmitAnnexBFrame(bs->data, bs->length, surf_w, surf_h)) {
+            SetHardwareModeState(true);
+            return CHANNEL_RC_OK;
+        }
+    } else if ((cmd->codecId == RDPGFX_CODECID_AVC444 ||
+                cmd->codecId == RDPGFX_CODECID_AVC444v2) &&
+               cmd->extra != nullptr) {
+        const auto* bs444 = static_cast<const RDPGFX_AVC444_BITMAP_STREAM*>(cmd->extra);
+        if (bs444->LC == 2U) {
+            // Aux chroma plane; if base stream already rendered via AMediaCodec, skip CPU pass
+            if (IsHardwareH264Active()) {
+                return CHANNEL_RC_OK;
+            }
+        } else {
+            const auto& base_avc = bs444->bitstream[0];
+            if (hw_decoder_.SubmitAnnexBFrame(base_avc.data, base_avc.length, surf_w, surf_h)) {
+                SetHardwareModeState(true);
+                return CHANNEL_RC_OK;
+            }
+        }
+    }
+
+    // Automatic fallback to FreeRDP GDI software / RFX / ClearCodec / Progressive path
+    frame_used_software_gfx_ = true;
+    if (orig_gfx_surface_command_ != nullptr) {
+        return orig_gfx_surface_command_(gfx, cmd);
+    }
+    return CHANNEL_RC_OK;
+}
+
+UINT RdpSession::OnGfxEndFrame(
+    RdpgfxClientContext* gfx,
+    const RDPGFX_END_FRAME_PDU* pdu) {
+    hw_decoder_.DrainOutputBuffers();
+
+    UINT rc = CHANNEL_RC_OK;
+    if (frame_used_software_gfx_ && orig_gfx_end_frame_ != nullptr) {
+        rc = orig_gfx_end_frame_(gfx, pdu);
+    }
+
+    if (gfx != nullptr && pdu != nullptr && gfx->FrameAcknowledge != nullptr) {
+        RDPGFX_FRAME_ACKNOWLEDGE_PDU ack{};
+        ack.frameId = pdu->frameId;
+        ack.totalFramesDecoded = ++total_gfx_frames_decoded_;
+        ack.queueDepth = hw_decoder_.GetInFlightFrames();
+        const UINT ack_rc = gfx->FrameAcknowledge(gfx, &ack);
+        if (rc == CHANNEL_RC_OK) {
+            rc = ack_rc;
+        }
+    }
+
+    return rc;
+}
+
+void RdpSession::SetHardwareModeState(bool hw_active) {
+    const bool previous = hardware_h264_active_.exchange(hw_active, std::memory_order_acq_rel);
+    if (previous != hw_active) {
+        ScopedThreadJniEnv scoped_env(vm_);
+        NotifyVideoModeChanged(scoped_env.env(), hw_active);
+    }
+}
+
 bool RdpSession::OnPostConnect(freerdp* instance) {
-    // PIXEL_FORMAT_RGBX32 matches Android's little-endian WINDOW_FORMAT_RGBA_8888 byte layout
     if (!gdi_init(instance, PIXEL_FORMAT_RGBX32)) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "gdi_init(PIXEL_FORMAT_RGBX32) failed");
         return false;
@@ -446,12 +815,13 @@ bool RdpSession::OnPostConnect(freerdp* instance) {
 }
 
 void RdpSession::OnPostDisconnect(freerdp* instance) {
+    hw_decoder_.Reset();
+    disp_context_ = nullptr;
     if (instance != nullptr) {
         if (instance->context != nullptr && instance->context->pubSub != nullptr) {
-            PubSub_UnsubscribeChannelConnected(
-                instance->context->pubSub, freerdp_client_OnChannelConnectedEventHandler);
+            PubSub_UnsubscribeChannelConnected(instance->context->pubSub, CallbackChannelConnected);
             PubSub_UnsubscribeChannelDisconnected(
-                instance->context->pubSub, freerdp_client_OnChannelDisconnectedEventHandler);
+                instance->context->pubSub, CallbackChannelDisconnected);
         }
         gdi_free(instance);
     }
@@ -489,8 +859,88 @@ bool RdpSession::OnEndPaint(rdpContext* context) {
     hwnd->invalid->null = TRUE;
     hwnd->ninvalid = 0;
 
+    SetHardwareModeState(false);
+    StageSoftwareFallbackFrame(gdi, x1, y1, x2 - x1, y2 - y1);
     BlitDirtyRegionToWindow(gdi, x1, y1, x2 - x1, y2 - y1);
     return true;
+}
+
+void RdpSession::StageSoftwareFallbackFrame(
+    rdpGdi* gdi,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h) {
+    if (gdi == nullptr || gdi->primary_buffer == nullptr || w <= 0 || h <= 0) {
+        return;
+    }
+
+    const int32_t left = std::clamp(x, 0, gdi->width);
+    const int32_t top = std::clamp(y, 0, gdi->height);
+    const int32_t right = std::clamp(x + w, left, gdi->width);
+    const int32_t bottom = std::clamp(y + h, top, gdi->height);
+    const int32_t copy_w = right - left;
+    const int32_t copy_h = bottom - top;
+    if (copy_w <= 0 || copy_h <= 0) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(sw_buffer_mutex_);
+        const size_t total_bytes =
+            static_cast<size_t>(gdi->width) * static_cast<size_t>(gdi->height) * 4ULL;
+        if (sw_width_ != gdi->width || sw_height_ != gdi->height ||
+            sw_rgba_buffer_.size() != total_bytes) {
+            sw_width_ = gdi->width;
+            sw_height_ = gdi->height;
+            sw_rgba_buffer_.assign(total_bytes, 0);
+            freerdp_image_copy(
+                sw_rgba_buffer_.data(),
+                PIXEL_FORMAT_RGBX32,
+                static_cast<size_t>(sw_width_) * 4ULL,
+                0,
+                0,
+                static_cast<uint32_t>(sw_width_),
+                static_cast<uint32_t>(sw_height_),
+                gdi->primary_buffer,
+                gdi->dstFormat,
+                gdi->stride,
+                0,
+                0,
+                &gdi->palette,
+                FREERDP_FLIP_NONE);
+            sw_dirty_y1_ = 0;
+            sw_dirty_y2_ = sw_height_;
+        } else {
+            freerdp_image_copy(
+                sw_rgba_buffer_.data(),
+                PIXEL_FORMAT_RGBX32,
+                static_cast<size_t>(sw_width_) * 4ULL,
+                static_cast<uint32_t>(left),
+                static_cast<uint32_t>(top),
+                static_cast<uint32_t>(copy_w),
+                static_cast<uint32_t>(copy_h),
+                gdi->primary_buffer,
+                gdi->dstFormat,
+                gdi->stride,
+                static_cast<uint32_t>(left),
+                static_cast<uint32_t>(top),
+                &gdi->palette,
+                FREERDP_FLIP_NONE);
+            if (!sw_frame_dirty_) {
+                sw_dirty_y1_ = top;
+                sw_dirty_y2_ = bottom;
+            } else {
+                sw_dirty_y1_ = std::min(sw_dirty_y1_, top);
+                sw_dirty_y2_ = std::max(sw_dirty_y2_, bottom);
+            }
+        }
+        sw_frame_dirty_ = true;
+    }
+
+    sw_rendered_frames_.fetch_add(1, std::memory_order_relaxed);
+    ScopedThreadJniEnv scoped_env(vm_);
+    NotifySoftwareFrameAvailable(scoped_env.env());
 }
 
 void RdpSession::BlitDirtyRegionToWindow(
@@ -508,12 +958,8 @@ void RdpSession::BlitDirtyRegionToWindow(
         return;
     }
 
-    ARect dirty{};
-    if (force_full_redraw_) {
-        dirty = ARect{0, 0, gdi->width, gdi->height};
-    } else {
-        dirty = ARect{x, y, x + w, y + h};
-    }
+    ARect dirty = force_full_redraw_ ? ARect{0, 0, gdi->width, gdi->height}
+                                     : ARect{x, y, x + w, y + h};
 
     ANativeWindow_Buffer out_buffer{};
     if (ANativeWindow_lock(native_window_, &out_buffer, &dirty) != 0) {
@@ -550,7 +996,6 @@ void RdpSession::BlitDirtyRegionToWindow(
 
     ANativeWindow_unlockAndPost(native_window_);
     force_full_redraw_ = false;
-    rendered_frames_.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool RdpSession::OnDesktopResize(rdpContext* context) {
@@ -559,6 +1004,8 @@ bool RdpSession::OnDesktopResize(rdpContext* context) {
     }
     const uint32_t width = freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopWidth);
     const uint32_t height = freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopHeight);
+
+    hw_decoder_.Reset();
 
     if (!gdi_resize(context->gdi, width, height)) {
         return false;
@@ -626,34 +1073,70 @@ DWORD RdpSession::OnVerifyCertificate(
         env->DeleteLocalRef(j_old_fp);
     }
 
-    // Return 2 (accept for session) so our Kotlin TOFU/Keystore layer retains full control
     return decision > 0 ? 2U : 0U;
 }
 
-bool RdpSession::DrainInputQueue(rdpContext* context) {
+bool RdpSession::DrainActionQueue(rdpContext* context) {
     if (context == nullptr || context->input == nullptr) {
         return true;
     }
 
-    std::deque<QueuedInputEvent> local_batch;
+    std::deque<QueuedAction> local_batch;
     {
-        std::lock_guard<std::mutex> lock(input_mutex_);
-        local_batch.swap(input_queue_);
+        std::lock_guard<std::mutex> lock(action_mutex_);
+        local_batch.swap(action_queue_);
     }
 
-    for (const auto& ev : local_batch) {
+    for (const auto& act : local_batch) {
         BOOL ok = TRUE;
-        switch (ev.type) {
-            case InputType::MOUSE:
-                ok = freerdp_input_send_mouse_event(context->input, ev.flags, ev.param1, ev.param2);
+        switch (act.type) {
+            case QueuedActionType::MOUSE:
+                ok = freerdp_input_send_mouse_event(
+                    context->input,
+                    act.flags,
+                    static_cast<UINT16>(act.param1 & 0xFFFFU),
+                    static_cast<UINT16>(act.param2 & 0xFFFFU));
                 break;
-            case InputType::SCANCODE:
+
+            case QueuedActionType::SCANCODE:
                 ok = freerdp_input_send_keyboard_event(
-                    context->input, ev.flags, static_cast<UINT8>(ev.param1 & 0xFFU));
+                    context->input, act.flags, static_cast<UINT8>(act.param1 & 0xFFU));
                 break;
-            case InputType::UNICODE_CHAR:
+
+            case QueuedActionType::UNICODE_CHAR:
                 ok = freerdp_input_send_unicode_keyboard_event(
-                    context->input, ev.flags, ev.param1);
+                    context->input, act.flags, static_cast<UINT16>(act.param1 & 0xFFFFU));
+                break;
+
+            case QueuedActionType::DISPLAY_RESIZE: {
+                if (disp_context_ != nullptr && disp_context_->SendMonitorLayout != nullptr &&
+                    context->settings != nullptr) {
+                    const uint32_t cur_w =
+                        freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopWidth);
+                    const uint32_t cur_h =
+                        freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopHeight);
+                    if (act.param1 != cur_w || act.param2 != cur_h) {
+                        DISPLAY_CONTROL_MONITOR_LAYOUT layout{};
+                        layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
+                        layout.Left = 0;
+                        layout.Top = 0;
+                        layout.Width = act.param1;
+                        layout.Height = act.param2;
+                        layout.PhysicalWidth = 0;
+                        layout.PhysicalHeight = 0;
+                        layout.Orientation = 0;
+                        layout.DesktopScaleFactor = 100;
+                        layout.DeviceScaleFactor = 100;
+                        disp_context_->SendMonitorLayout(disp_context_, 1, &layout);
+                    }
+                }
+                break;
+            }
+
+            case QueuedActionType::CLIPBOARD_TEXT:
+                if (cliprdr_handler_ != nullptr) {
+                    cliprdr_handler_->PushClientUtf8TextOnWorker(act.text);
+                }
                 break;
         }
         if (!ok) {
@@ -669,7 +1152,6 @@ bool RdpSession::RunEventLoop(freerdp* instance) {
 
     while (!stop_requested_.load(std::memory_order_acquire) &&
            !freerdp_shall_disconnect_context(context)) {
-        // Repaint full frame if a surface was newly attached while session was already live
         if (context->gdi != nullptr) {
             bool needs_repaint = false;
             {
@@ -681,6 +1163,9 @@ bool RdpSession::RunEventLoop(freerdp* instance) {
                     context->gdi, 0, 0, context->gdi->width, context->gdi->height);
             }
         }
+
+        // Opportunistically drain any asynchronous AMediaCodec frames
+        hw_decoder_.DrainOutputBuffers();
 
         DWORD count = 0;
         if (wake_event_ != nullptr) {
@@ -695,7 +1180,8 @@ bool RdpSession::RunEventLoop(freerdp* instance) {
         }
         count += rdp_handles;
 
-        const DWORD wait_rc = WaitForMultipleObjects(count, handles, FALSE, 250);
+        const DWORD timeout_ms = hw_decoder_.GetInFlightFrames() > 0 ? 8U : 200U;
+        const DWORD wait_rc = WaitForMultipleObjects(count, handles, FALSE, timeout_ms);
         if (wait_rc == WAIT_FAILED) {
             __android_log_print(ANDROID_LOG_ERROR, kTag, "WaitForMultipleObjects failed");
             return false;
@@ -709,8 +1195,8 @@ bool RdpSession::RunEventLoop(freerdp* instance) {
             ResetEvent(wake_event_);
         }
 
-        if (!DrainInputQueue(context)) {
-            __android_log_print(ANDROID_LOG_WARN, kTag, "Failed dispatching queued input PDU");
+        if (!DrainActionQueue(context)) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "Failed dispatching queued session action");
             return false;
         }
 
@@ -812,6 +1298,35 @@ void RdpSession::NotifyError(JNIEnv* env, const std::string& message, int32_t er
     env->CallVoidMethod(listener_global_, mid_on_error_, j_msg, error_code);
     ClearPendingException(env);
     env->DeleteLocalRef(j_msg);
+}
+
+void RdpSession::NotifyVideoModeChanged(JNIEnv* env, bool hardware_h264) {
+    if (env == nullptr || listener_global_ == nullptr || mid_on_video_mode_changed_ == nullptr) {
+        return;
+    }
+    env->CallVoidMethod(
+        listener_global_, mid_on_video_mode_changed_, hardware_h264 ? JNI_TRUE : JNI_FALSE);
+    ClearPendingException(env);
+}
+
+void RdpSession::NotifySoftwareFrameAvailable(JNIEnv* env) {
+    if (env == nullptr || listener_global_ == nullptr || mid_on_sw_frame_available_ == nullptr) {
+        return;
+    }
+    env->CallVoidMethod(listener_global_, mid_on_sw_frame_available_);
+    ClearPendingException(env);
+}
+
+void RdpSession::NotifyRemoteClipboardText(const std::string& utf8_text) {
+    ScopedThreadJniEnv scoped_env(vm_);
+    JNIEnv* env = scoped_env.env();
+    if (env == nullptr || listener_global_ == nullptr || mid_on_remote_clipboard_ == nullptr) {
+        return;
+    }
+    jstring j_text = env->NewStringUTF(utf8_text.c_str());
+    env->CallVoidMethod(listener_global_, mid_on_remote_clipboard_, j_text);
+    ClearPendingException(env);
+    env->DeleteLocalRef(j_text);
 }
 
 }  // namespace cloudrdp

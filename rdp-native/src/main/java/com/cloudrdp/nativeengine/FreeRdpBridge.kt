@@ -22,8 +22,8 @@ data class NativeEngineInfo(
 /**
  * Thread-safe Kotlin bridge to `librdp-native.so` (`libfreerdp3`, `libfreerdp-client3`, `libwinpr3`).
  *
- * Strict Guardrail #2: Network I/O, JNI calls, and library loading are strictly forbidden
- * on the Android Main Thread and always dispatched onto worker threads.
+ * Strict Guardrail #2: Network I/O, JNI calls, and frame decoding are strictly forbidden
+ * on the Android Main Thread.
  */
 object FreeRdpBridge {
 
@@ -119,6 +119,23 @@ object FreeRdpBridge {
             nativeDestroySession(handle)
         }
 
+    internal suspend fun attachCodecSurface(
+        handle: Long,
+        codecSurface: Surface?,
+        dispatcher: CoroutineDispatcher,
+    ) = withContext(dispatcher) {
+        if (handle == 0L || !isLibraryLoaded) return@withContext
+        assertWorkerThread()
+        nativeAttachCodecSurface(handle, codecSurface)
+    }
+
+    internal suspend fun detachCodecSurface(handle: Long, dispatcher: CoroutineDispatcher) =
+        withContext(dispatcher) {
+            if (handle == 0L || !isLibraryLoaded) return@withContext
+            assertWorkerThread()
+            nativeDetachCodecSurface(handle)
+        }
+
     internal suspend fun attachSurface(
         handle: Long,
         surface: Surface?,
@@ -135,6 +152,16 @@ object FreeRdpBridge {
             assertWorkerThread()
             nativeDetachSurface(handle)
         }
+
+    /**
+     * Called directly from the dedicated OpenGL ES `GLThread` (never the Android Main Thread)
+     * to upload dirty software/RFX fallback scanlines into `GL_TEXTURE_2D` without JVM Bitmaps.
+     */
+    fun uploadSoftwareFrameOnGlThread(handle: Long, glTextureId: Int): Boolean {
+        if (handle == 0L || !isLibraryLoaded) return false
+        assertWorkerThread()
+        return nativeUploadSoftwareFrameToGl(handle, glTextureId)
+    }
 
     internal suspend fun sendMouseEvent(
         handle: Long,
@@ -170,11 +197,49 @@ object FreeRdpBridge {
         nativeSendUnicodeKey(handle, flags, utf16Code)
     }
 
+    internal suspend fun requestDisplayResize(
+        handle: Long,
+        width: Int,
+        height: Int,
+        dispatcher: CoroutineDispatcher,
+    ) = withContext(dispatcher) {
+        if (handle == 0L || !isLibraryLoaded) return@withContext
+        assertWorkerThread()
+        nativeRequestDisplayResize(handle, width, height)
+    }
+
+    internal suspend fun pushClipboardUtf8(
+        handle: Long,
+        utf8Text: String,
+        dispatcher: CoroutineDispatcher,
+    ) = withContext(dispatcher) {
+        if (handle == 0L || !isLibraryLoaded) return@withContext
+        assertWorkerThread()
+        nativePushClipboardUtf8(handle, utf8Text)
+    }
+
+    internal suspend fun setClipboardSyncEnabled(
+        handle: Long,
+        enabled: Boolean,
+        dispatcher: CoroutineDispatcher,
+    ) = withContext(dispatcher) {
+        if (handle == 0L || !isLibraryLoaded) return@withContext
+        assertWorkerThread()
+        nativeSetClipboardSyncEnabled(handle, enabled)
+    }
+
     internal suspend fun getRenderedFrames(handle: Long, dispatcher: CoroutineDispatcher): Int =
         withContext(dispatcher) {
             if (handle == 0L || !isLibraryLoaded) return@withContext 0
             assertWorkerThread()
             nativeGetRenderedFrames(handle)
+        }
+
+    internal suspend fun getDroppedFrames(handle: Long, dispatcher: CoroutineDispatcher): Int =
+        withContext(dispatcher) {
+            if (handle == 0L || !isLibraryLoaded) return@withContext 0
+            assertWorkerThread()
+            nativeGetDroppedFrames(handle)
         }
 
     private external fun nativeGetFreeRdpVersion(): String
@@ -196,10 +261,17 @@ object FreeRdpBridge {
 
     private external fun nativeRequestDisconnect(handle: Long)
     private external fun nativeDestroySession(handle: Long)
+    private external fun nativeAttachCodecSurface(handle: Long, codecSurface: Surface?)
+    private external fun nativeDetachCodecSurface(handle: Long)
     private external fun nativeAttachSurface(handle: Long, surface: Surface?)
     private external fun nativeDetachSurface(handle: Long)
+    private external fun nativeUploadSoftwareFrameToGl(handle: Long, texId: Int): Boolean
     private external fun nativeSendMouseEvent(handle: Long, flags: Int, x: Int, y: Int)
     private external fun nativeSendKeyScancode(handle: Long, flags: Int, scancode: Int)
     private external fun nativeSendUnicodeKey(handle: Long, flags: Int, utf16Code: Int)
+    private external fun nativeRequestDisplayResize(handle: Long, width: Int, height: Int)
+    private external fun nativePushClipboardUtf8(handle: Long, utf8Text: String)
+    private external fun nativeSetClipboardSyncEnabled(handle: Long, enabled: Boolean)
     private external fun nativeGetRenderedFrames(handle: Long): Int
+    private external fun nativeGetDroppedFrames(handle: Long): Int
 }

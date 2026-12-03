@@ -23,6 +23,11 @@ object RdpKeyFlags {
     const val RELEASE: Int = 0x8000
 }
 
+enum class VideoPipelineMode {
+    SOFTWARE_FALLBACK,
+    HARDWARE_H264_OES,
+}
+
 /**
  * Ephemeral in-memory RDP session configuration.
  * Passwords are held in a mutable [CharArray] and wiped immediately after native handoff.
@@ -71,6 +76,9 @@ interface NativeRdpSessionListener {
     fun onConnected(width: Int, height: Int)
     fun onDisconnected(reason: String, errorCode: Int)
     fun onError(message: String, errorCode: Int)
+    fun onVideoModeChanged(hardwareH264: Boolean)
+    fun onSoftwareFrameAvailable()
+    fun onRemoteClipboardText(utf8Text: String)
     fun onVerifyCertificate(
         host: String,
         port: Int,

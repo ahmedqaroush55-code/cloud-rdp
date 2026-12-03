@@ -6,11 +6,17 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -30,11 +36,47 @@ data class PendingCertificatePrompt(
 }
 
 /**
+ * Debounces dynamic display resize (`DISP`) requests by [debounceMs] (300ms default)
+ * and enforces FreeRDP/Windows even-pixel alignment (`width % 2 == 0`, `height % 2 == 0`).
+ */
+class DisplayResizeDebouncer(
+    private val scope: CoroutineScope,
+    private val debounceMs: Long = 300L,
+    private val onDispatchResize: suspend (alignedWidth: Int, alignedHeight: Int) -> Unit,
+) {
+    private var pendingJob: Job? = null
+    private var lastSentWidth: Int = 0
+    private var lastSentHeight: Int = 0
+
+    fun onViewportChanged(rawWidth: Int, rawHeight: Int) {
+        if (rawWidth <= 0 || rawHeight <= 0) return
+        val alignedW = rawWidth.coerceIn(320, 4096) and 1.inv()
+        val alignedH = rawHeight.coerceIn(240, 4096) and 1.inv()
+
+        pendingJob?.cancel()
+        pendingJob = scope.launch {
+            delay(debounceMs)
+            if (alignedW != lastSentWidth || alignedH != lastSentHeight) {
+                lastSentWidth = alignedW
+                lastSentHeight = alignedH
+                onDispatchResize(alignedW, alignedH)
+            }
+        }
+    }
+
+    fun reset(initialWidth: Int = 0, initialHeight: Int = 0) {
+        pendingJob?.cancel()
+        pendingJob = null
+        lastSentWidth = initialWidth
+        lastSentHeight = initialHeight
+    }
+}
+
+/**
  * High-level coroutine-driven RDP session controller.
  *
  * Serializes all JNI mutations and input dispatches through a dedicated FIFO worker lane on
- * [Dispatchers.IO] so zero JNI work ever runs on the Android Main Thread while preserving
- * strict mouse/keyboard event ordering.
+ * [Dispatchers.IO] so zero JNI work ever runs on the Android Main Thread.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RdpSessionClient(
@@ -47,6 +89,26 @@ class RdpSessionClient(
     private val _state = MutableStateFlow<RdpSessionState>(RdpSessionState.Idle)
     val state: StateFlow<RdpSessionState> = _state.asStateFlow()
 
+    private val _videoPipelineMode = MutableStateFlow(VideoPipelineMode.SOFTWARE_FALLBACK)
+    val videoPipelineMode: StateFlow<VideoPipelineMode> = _videoPipelineMode.asStateFlow()
+
+    private val _clipboardSyncEnabled = MutableStateFlow(true)
+    val clipboardSyncEnabled: StateFlow<Boolean> = _clipboardSyncEnabled.asStateFlow()
+
+    private val _remoteClipboardText = MutableSharedFlow<String>(
+        replay = 0,
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val remoteClipboardText: SharedFlow<String> = _remoteClipboardText.asSharedFlow()
+
+    private val _softwareFrameSignal = MutableSharedFlow<Unit>(
+        replay = 0,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val softwareFrameSignal: SharedFlow<Unit> = _softwareFrameSignal.asSharedFlow()
+
     private val _pendingCertificate = MutableStateFlow<PendingCertificatePrompt?>(null)
     val pendingCertificate: StateFlow<PendingCertificatePrompt?> = _pendingCertificate.asStateFlow()
 
@@ -54,7 +116,26 @@ class RdpSessionClient(
     private var activeHandle: Long = 0L
 
     @Volatile
-    private var latestSurface: Surface? = null
+    private var latestCodecSurface: Surface? = null
+
+    @Volatile
+    private var latestRawSurface: Surface? = null
+
+    @Volatile
+    private var lastRemoteClipEchoGuard: String? = null
+
+    private val resizeDebouncer = DisplayResizeDebouncer(
+        scope = scope,
+        debounceMs = 300L,
+        onDispatchResize = { alignedW, alignedH ->
+            commandChannel.trySend {
+                val handle = activeHandle
+                if (handle != 0L) {
+                    FreeRdpBridge.requestDisplayResize(handle, alignedW, alignedH, ioLane)
+                }
+            }
+        },
+    )
 
     init {
         scope.launch {
@@ -66,6 +147,9 @@ class RdpSessionClient(
 
     fun connect(config: RdpConnectionConfig) {
         _state.value = RdpSessionState.Connecting(config.host, config.port)
+        _videoPipelineMode.value = VideoPipelineMode.SOFTWARE_FALLBACK
+        resizeDebouncer.reset(config.desktopWidth, config.desktopHeight)
+
         commandChannel.trySend {
             val previous = activeHandle
             if (previous != 0L) {
@@ -94,6 +178,25 @@ class RdpSessionClient(
                     _state.value = RdpSessionState.Error(message, errorCode)
                 }
 
+                override fun onVideoModeChanged(hardwareH264: Boolean) {
+                    _videoPipelineMode.value = if (hardwareH264) {
+                        VideoPipelineMode.HARDWARE_H264_OES
+                    } else {
+                        VideoPipelineMode.SOFTWARE_FALLBACK
+                    }
+                }
+
+                override fun onSoftwareFrameAvailable() {
+                    _softwareFrameSignal.tryEmit(Unit)
+                }
+
+                override fun onRemoteClipboardText(utf8Text: String) {
+                    if (_clipboardSyncEnabled.value && utf8Text.isNotEmpty()) {
+                        lastRemoteClipEchoGuard = utf8Text
+                        _remoteClipboardText.tryEmit(utf8Text)
+                    }
+                }
+
                 override fun onVerifyCertificate(
                     host: String,
                     port: Int,
@@ -104,7 +207,6 @@ class RdpSessionClient(
                     isChanged: Boolean,
                     oldFingerprint: String?,
                 ): Int {
-                    // Invoked on the dedicated native C++ FreeRdpWorker thread (never Main Thread)
                     val deferred = CompletableDeferred<Boolean>()
                     val prompt = PendingCertificatePrompt(
                         certificate = RdpCertificateInfo(
@@ -136,10 +238,16 @@ class RdpSessionClient(
                 return@trySend
             }
             activeHandle = newHandle
+            FreeRdpBridge.setClipboardSyncEnabled(newHandle, _clipboardSyncEnabled.value, ioLane)
 
-            val surface = latestSurface
-            if (surface != null && surface.isValid) {
-                FreeRdpBridge.attachSurface(newHandle, surface, ioLane)
+            val codecSurface = latestCodecSurface
+            if (codecSurface != null && codecSurface.isValid) {
+                FreeRdpBridge.attachCodecSurface(newHandle, codecSurface, ioLane)
+            }
+
+            val rawSurface = latestRawSurface
+            if (rawSurface != null && rawSurface.isValid) {
+                FreeRdpBridge.attachSurface(newHandle, rawSurface, ioLane)
             }
         }
     }
@@ -147,6 +255,7 @@ class RdpSessionClient(
     fun disconnect() {
         _pendingCertificate.value?.reject()
         _pendingCertificate.value = null
+        resizeDebouncer.reset()
         commandChannel.trySend {
             val handle = activeHandle
             if (handle != 0L) {
@@ -160,8 +269,28 @@ class RdpSessionClient(
         }
     }
 
+    fun attachCodecSurface(surface: Surface) {
+        latestCodecSurface = surface
+        commandChannel.trySend {
+            val handle = activeHandle
+            if (handle != 0L && surface.isValid) {
+                FreeRdpBridge.attachCodecSurface(handle, surface, ioLane)
+            }
+        }
+    }
+
+    fun detachCodecSurface() {
+        latestCodecSurface = null
+        commandChannel.trySend {
+            val handle = activeHandle
+            if (handle != 0L) {
+                FreeRdpBridge.detachCodecSurface(handle, ioLane)
+            }
+        }
+    }
+
     fun attachSurface(surface: Surface) {
-        latestSurface = surface
+        latestRawSurface = surface
         commandChannel.trySend {
             val handle = activeHandle
             if (handle != 0L && surface.isValid) {
@@ -171,11 +300,51 @@ class RdpSessionClient(
     }
 
     fun detachSurface() {
-        latestSurface = null
+        latestRawSurface = null
         commandChannel.trySend {
             val handle = activeHandle
             if (handle != 0L) {
                 FreeRdpBridge.detachSurface(handle, ioLane)
+            }
+        }
+    }
+
+    /**
+     * Invoked strictly on the OpenGL ES `GLThread` during software-fallback rendering.
+     */
+    fun uploadSoftwareFrameOnGlThread(glTextureId: Int): Boolean {
+        val handle = activeHandle
+        if (handle == 0L) return false
+        return FreeRdpBridge.uploadSoftwareFrameOnGlThread(handle, glTextureId)
+    }
+
+    /**
+     * Debounces viewport size changes (screen rotation / IME open-close) by `300ms`
+     * before dispatching `DispClientContext->SendMonitorLayout` with even dimensions.
+     */
+    fun onViewportResized(widthPx: Int, heightPx: Int) {
+        if (_state.value is RdpSessionState.Connected) {
+            resizeDebouncer.onViewportChanged(widthPx, heightPx)
+        }
+    }
+
+    fun setClipboardSyncEnabled(enabled: Boolean) {
+        _clipboardSyncEnabled.value = enabled
+        commandChannel.trySend {
+            val handle = activeHandle
+            if (handle != 0L) {
+                FreeRdpBridge.setClipboardSyncEnabled(handle, enabled, ioLane)
+            }
+        }
+    }
+
+    fun pushLocalClipboardText(utf8Text: String) {
+        if (!_clipboardSyncEnabled.value || utf8Text.isEmpty()) return
+        if (utf8Text == lastRemoteClipEchoGuard) return
+        commandChannel.trySend {
+            val handle = activeHandle
+            if (handle != 0L) {
+                FreeRdpBridge.pushClipboardUtf8(handle, utf8Text, ioLane)
             }
         }
     }

@@ -11,8 +11,10 @@ import com.cloudrdp.nativeengine.PendingCertificatePrompt
 import com.cloudrdp.nativeengine.RdpConnectionConfig
 import com.cloudrdp.nativeengine.RdpSessionClient
 import com.cloudrdp.nativeengine.RdpSessionState
+import com.cloudrdp.nativeengine.VideoPipelineMode
 import com.cloudrdp.security.RdpSecurityPolicy
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -28,10 +30,17 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     private val sessionClient = RdpSessionClient()
 
     val sessionState: StateFlow<RdpSessionState> = sessionClient.state
+    val videoPipelineMode: StateFlow<VideoPipelineMode> = sessionClient.videoPipelineMode
+    val clipboardSyncEnabled: StateFlow<Boolean> = sessionClient.clipboardSyncEnabled
+    val remoteClipboardText: SharedFlow<String> = sessionClient.remoteClipboardText
+    val softwareFrameSignal: SharedFlow<Unit> = sessionClient.softwareFrameSignal
     val pendingCertificate: StateFlow<PendingCertificatePrompt?> = sessionClient.pendingCertificate
 
     private val _engineInfo = MutableStateFlow<NativeEngineInfo?>(null)
     val engineInfo: StateFlow<NativeEngineInfo?> = _engineInfo.asStateFlow()
+
+    private val _autoResizeDisp = MutableStateFlow(true)
+    val autoResizeDisp: StateFlow<Boolean> = _autoResizeDisp.asStateFlow()
 
     private val filesDirPath: String = application.filesDir.absolutePath
 
@@ -89,12 +98,29 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         sessionClient.disconnect()
     }
 
-    fun onSurfaceAvailable(surface: Surface) {
-        sessionClient.attachSurface(surface)
+    fun onCodecSurfaceReady(surface: Surface) {
+        sessionClient.attachCodecSurface(surface)
     }
 
-    fun onSurfaceDestroyed() {
-        sessionClient.detachSurface()
+    fun onCodecSurfaceReleased() {
+        sessionClient.detachCodecSurface()
+    }
+
+    fun uploadSoftwareFrameOnGlThread(texId: Int): Boolean =
+        sessionClient.uploadSoftwareFrameOnGlThread(texId)
+
+    fun onViewportSizeChanged(widthPx: Int, heightPx: Int) {
+        if (_autoResizeDisp.value) {
+            sessionClient.onViewportResized(widthPx, heightPx)
+        }
+    }
+
+    fun toggleClipboardSync() {
+        sessionClient.setClipboardSyncEnabled(!clipboardSyncEnabled.value)
+    }
+
+    fun onLocalClipboardChanged(utf8Text: String) {
+        sessionClient.pushLocalClipboardText(utf8Text)
     }
 
     fun onSingleTapClick(x: Int, y: Int) {

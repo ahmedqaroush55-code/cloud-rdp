@@ -1,7 +1,6 @@
 package com.cloudrdp.app
 
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -31,6 +30,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun CloudRdpAppRoot(vm: SessionViewModel = viewModel()) {
     val sessionState by vm.sessionState.collectAsStateWithLifecycle()
+    val videoPipelineMode by vm.videoPipelineMode.collectAsStateWithLifecycle()
+    val clipboardSyncEnabled by vm.clipboardSyncEnabled.collectAsStateWithLifecycle()
     val pendingCertificate by vm.pendingCertificate.collectAsStateWithLifecycle()
     val engineInfo by vm.engineInfo.collectAsStateWithLifecycle()
 
@@ -48,9 +49,17 @@ fun CloudRdpAppRoot(vm: SessionViewModel = viewModel()) {
     if (isSessionActive) {
         ActiveSessionScreen(
             sessionState = sessionState,
+            videoPipelineMode = videoPipelineMode,
+            clipboardSyncEnabled = clipboardSyncEnabled,
+            remoteClipboardText = vm.remoteClipboardText,
+            softwareFrameSignal = vm.softwareFrameSignal,
             pendingCertificate = pendingCertificate,
-            onSurfaceAvailable = vm::onSurfaceAvailable,
-            onSurfaceDestroyed = vm::onSurfaceDestroyed,
+            onCodecSurfaceReady = vm::onCodecSurfaceReady,
+            onCodecSurfaceReleased = vm::onCodecSurfaceReleased,
+            uploadSoftwareTextureOnGlThread = vm::uploadSoftwareFrameOnGlThread,
+            onViewportSizeChanged = vm::onViewportSizeChanged,
+            onToggleClipboardSync = vm::toggleClipboardSync,
+            onLocalClipboardChanged = vm::onLocalClipboardChanged,
             onSingleTapClick = vm::onSingleTapClick,
             onPointerMove = vm::onPointerMove,
             onScancodeKey = vm::onScancodeKey,
