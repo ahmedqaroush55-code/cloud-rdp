@@ -1,0 +1,68 @@
+name: Android Native CI (arm64-v8a)
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+env:
+  ANDROID_ABI: arm64-v8a
+  ANDROID_API: "26"
+  NDK_VERSION: "27.2.12479018"
+  CMAKE_VERSION: "3.22.1"
+
+jobs:
+  build-apk:
+    name: Build FreeRDP 3.x + Debug APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config perl make git
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android NDK r27 & CMake
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${NDK_VERSION}" \
+            "cmake;${CMAKE_VERSION}"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Cache Prebuilt FreeRDP 3.x + OpenSSL + OpenH264 (arm64-v8a)
+        uses: actions/cache@v4
+        with:
+          path: rdp-native/prebuilt/arm64-v8a
+          key: freerdp3-prebuilt-arm64-v8a-${{ hashFiles('scripts/build-freerdp-android.sh') }}
+
+      - name: Cross-compile FreeRDP 3.x + OpenSSL + OpenH264 (skipped on cache hit)
+        run: ./scripts/build-freerdp-android.sh
+
+      - name: Set up Gradle with Build Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Unit Tests & Assemble Debug APK
+        run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-rdp-arm64-v8a-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,15 @@
+# Gradle & Android build outputs
+.gradle/
+**/build/
+**/.cxx/
+local.properties
+
+# Prebuilt native dependencies (generated & cached by scripts/build-freerdp-android.sh)
+rdp-native/prebuilt/
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+*.keystore
+*.jks
