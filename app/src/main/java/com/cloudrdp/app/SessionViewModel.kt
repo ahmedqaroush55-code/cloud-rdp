@@ -1,6 +1,7 @@
 package com.cloudrdp.app
 
 import android.app.Application
+import android.util.Log
 import android.view.Surface
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.AndroidViewModel
@@ -56,6 +57,8 @@ enum class ResolutionPreset(val label: String, val width: Int, val height: Int) 
             entries.firstOrNull { it.width == width && it.height == height } ?: HD_720P
     }
 }
+
+private const val TAG = "SessionViewModel"
 
 data class MitmWarningDialogState(
     val host: String,
@@ -149,12 +152,27 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     private val filesDirPath: String = application.filesDir.absolutePath
 
+    /**
+     * Process-wide native environment init (HOME + FreeRDP config dirs). Runs once at startup,
+     * before any GLSurfaceView exists, so `setenv()` can never race EGL driver `getenv()` calls.
+     */
+    private val nativeEnvInitJob = viewModelScope.launch {
+        runCatching { FreeRdpBridge.initEnvironment(filesDirPath) }
+            .onFailure { err ->
+                Log.e(TAG, "Native environment init failed", err)
+                _uiNotice.value = "Native engine init failed: ${err.message ?: err::class.java.simpleName}"
+            }
+    }
+
     init {
-        networkMonitor.start()
+        runCatching { networkMonitor.start() }
+            .onFailure { Log.e(TAG, "NetworkMonitor start failed", it) }
 
         viewModelScope.launch {
+            nativeEnvInitJob.join()
             runCatching { FreeRdpBridge.queryNativeEngineInfo() }
                 .onSuccess { _engineInfo.value = it }
+                .onFailure { Log.e(TAG, "queryNativeEngineInfo failed", it) }
         }
 
         viewModelScope.launch {
@@ -299,6 +317,19 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun beginNewSession(profile: ServerProfile) {
+        runCatching { beginNewSessionUnsafe(profile) }
+            .onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                Log.e(TAG, "beginNewSession failed", err)
+                closeSshTunnelAsync()
+                val msg = "Connect failed: ${err.message ?: err::class.java.simpleName}"
+                _uiNotice.value = msg
+                runCatching { sessionClient.failTerminal(msg, -500) }
+            }
+    }
+
+    private suspend fun beginNewSessionUnsafe(profile: ServerProfile) {
+        nativeEnvInitJob.join()
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectTracker.reset()
@@ -342,7 +373,15 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 sessionClient.failTerminal(fallbackMessage, fallbackCode)
                 return@launch
             }
-            connectInternal(profile, preserveReconnectingUi = true)
+            runCatching { connectInternal(profile, preserveReconnectingUi = true) }
+                .onFailure { err ->
+                    if (err is kotlinx.coroutines.CancellationException) throw err
+                    Log.e(TAG, "Silent reconnect failed", err)
+                    sessionClient.failTerminal(
+                        "Reconnect failed: ${err.message ?: err::class.java.simpleName}",
+                        -500,
+                    )
+                }
         }
     }
 
@@ -470,8 +509,8 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         sessionClient.attachCodecSurface(surface)
     }
 
-    fun onCodecSurfaceReleased() {
-        sessionClient.detachCodecSurface()
+    fun onCodecSurfaceReleased(surface: Surface, releaseConsumer: () -> Unit) {
+        sessionClient.detachCodecSurface(surface, releaseConsumer)
     }
 
     fun uploadSoftwareFrameOnGlThread(texId: Int): Boolean =

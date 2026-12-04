@@ -77,7 +77,7 @@ fun ActiveSessionScreen(
     softwareFrameSignal: SharedFlow<Unit>,
     pendingCertificate: PendingCertificatePrompt?,
     onCodecSurfaceReady: (Surface) -> Unit,
-    onCodecSurfaceReleased: () -> Unit,
+    onCodecSurfaceReleased: (Surface, () -> Unit) -> Unit,
     uploadSoftwareTextureOnGlThread: (Int) -> Boolean,
     onViewportSizeChanged: (Int, Int) -> Unit,
     onGestureEffect: (GestureEffect) -> Unit,
@@ -117,34 +117,40 @@ fun ActiveSessionScreen(
 
     // Server -> Android UTF-8 clipboard sync
     LaunchedEffect(remoteClipboardText) {
-        val clipboardManager =
+        val clipboardManager = runCatching {
             context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        }.getOrNull()
         remoteClipboardText.collect { text ->
             if (latestClipEnabled && text.isNotEmpty()) {
-                clipboardManager?.setPrimaryClip(ClipData.newPlainText("CloudRDP", text))
+                runCatching {
+                    clipboardManager?.setPrimaryClip(ClipData.newPlainText("CloudRDP", text))
+                }
             }
         }
     }
 
     // Android -> Server UTF-8 clipboard sync
     DisposableEffect(context, clipboardSyncEnabled) {
-        val clipboardManager =
+        val clipboardManager = runCatching {
             context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        }.getOrNull()
         val listener = ClipboardManager.OnPrimaryClipChangedListener {
             if (!latestClipEnabled) return@OnPrimaryClipChangedListener
-            val text = clipboardManager
-                ?.primaryClip
-                ?.takeIf { it.itemCount > 0 }
-                ?.getItemAt(0)
-                ?.coerceToText(context)
-                ?.toString()
+            val text = runCatching {
+                clipboardManager
+                    ?.primaryClip
+                    ?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)
+                    ?.coerceToText(context)
+                    ?.toString()
+            }.getOrNull()
             if (!text.isNullOrEmpty()) {
                 onLocalClipboardChanged(text)
             }
         }
-        clipboardManager?.addPrimaryClipChangedListener(listener)
+        runCatching { clipboardManager?.addPrimaryClipChangedListener(listener) }
         onDispose {
-            clipboardManager?.removePrimaryClipChangedListener(listener)
+            runCatching { clipboardManager?.removePrimaryClipChangedListener(listener) }
         }
     }
 

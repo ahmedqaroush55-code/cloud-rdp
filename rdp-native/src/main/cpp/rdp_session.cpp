@@ -3,6 +3,7 @@
 #include <android/log.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <chrono>
@@ -19,6 +20,7 @@ extern "C" {
 #include <freerdp/error.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/gdi/gfx.h>
+#include <freerdp/graphics.h>
 #include <freerdp/input.h>
 #include <freerdp/settings.h>
 #include <openssl/crypto.h>
@@ -29,11 +31,99 @@ namespace cloudrdp {
 namespace {
 
 constexpr const char* kTag = "CloudRdpSession";
+std::once_flag g_home_init_once;
 
 struct CloudRdpClientContext {
     rdpClientContext common;
     RdpSession* session;
 };
+
+void EnsureDirectoryTree(const std::string& dir_path) {
+    if (dir_path.empty()) {
+        return;
+    }
+    std::string accum;
+    accum.reserve(dir_path.size());
+    for (size_t i = 0; i < dir_path.size(); ++i) {
+        const char ch = dir_path[i];
+        accum.push_back(ch);
+        if (ch == '/' && accum.size() > 1U) {
+            mkdir(accum.c_str(), 0700);
+        }
+    }
+    mkdir(accum.c_str(), 0700);
+}
+
+/**
+ * Converts arbitrary UTF-8 (including 4-byte supplementary code points or malformed server bytes)
+ * into a Java String via UTF-16 `env->NewString(...)` so Android ART CheckJNI never aborts on
+ * Modified-UTF-8 differences in `NewStringUTF`.
+ */
+jstring Utf8ToJString(JNIEnv* env, const char* raw) {
+    if (env == nullptr) {
+        return nullptr;
+    }
+    if (raw == nullptr || raw[0] == '\0') {
+        const jchar empty = 0;
+        return env->NewString(&empty, 0);
+    }
+
+    const auto* bytes = reinterpret_cast<const uint8_t*>(raw);
+    const size_t len = std::strlen(raw);
+    std::vector<jchar> utf16;
+    utf16.reserve(len);
+
+    size_t i = 0;
+    while (i < len) {
+        uint32_t cp = 0xFFFDU;
+        const uint8_t b0 = bytes[i];
+        if (b0 < 0x80U) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0U) == 0xC0U && (i + 1) < len && (bytes[i + 1] & 0xC0U) == 0x80U) {
+            cp = ((static_cast<uint32_t>(b0 & 0x1FU) << 6U) |
+                  static_cast<uint32_t>(bytes[i + 1] & 0x3FU));
+            if (cp < 0x80U) {
+                cp = 0xFFFDU;
+            }
+            i += 2;
+        } else if ((b0 & 0xF0U) == 0xE0U && (i + 2) < len &&
+                   (bytes[i + 1] & 0xC0U) == 0x80U && (bytes[i + 2] & 0xC0U) == 0x80U) {
+            cp = ((static_cast<uint32_t>(b0 & 0x0FU) << 12U) |
+                  (static_cast<uint32_t>(bytes[i + 1] & 0x3FU) << 6U) |
+                  static_cast<uint32_t>(bytes[i + 2] & 0x3FU));
+            if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+                cp = 0xFFFDU;
+            }
+            i += 3;
+        } else if ((b0 & 0xF8U) == 0xF0U && (i + 3) < len &&
+                   (bytes[i + 1] & 0xC0U) == 0x80U &&
+                   (bytes[i + 2] & 0xC0U) == 0x80U &&
+                   (bytes[i + 3] & 0xC0U) == 0x80U) {
+            cp = ((static_cast<uint32_t>(b0 & 0x07U) << 18U) |
+                  (static_cast<uint32_t>(bytes[i + 1] & 0x3FU) << 12U) |
+                  (static_cast<uint32_t>(bytes[i + 2] & 0x3FU) << 6U) |
+                  static_cast<uint32_t>(bytes[i + 3] & 0x3FU));
+            if (cp < 0x10000U || cp > 0x10FFFFU) {
+                cp = 0xFFFDU;
+            }
+            i += 4;
+        } else {
+            cp = 0xFFFDU;
+            i += 1;
+        }
+
+        if (cp <= 0xFFFFU) {
+            utf16.push_back(static_cast<jchar>(cp));
+        } else {
+            const uint32_t sub = cp - 0x10000U;
+            utf16.push_back(static_cast<jchar>(0xD800U | ((sub >> 10U) & 0x3FFU)));
+            utf16.push_back(static_cast<jchar>(0xDC00U | (sub & 0x3FFU)));
+        }
+    }
+
+    return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
+}
 
 RdpSession* GetSession(rdpContext* context) noexcept {
     if (context == nullptr) {
@@ -98,6 +188,57 @@ void ClearPendingException(JNIEnv* env) {
     }
 }
 
+jmethodID LookupMethodChecked(JNIEnv* env, jclass cls, const char* name, const char* sig) {
+    if (env == nullptr || cls == nullptr) {
+        return nullptr;
+    }
+    jmethodID mid = env->GetMethodID(cls, name, sig);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return nullptr;
+    }
+    return mid;
+}
+
+extern "C" BOOL NoopPointerNew(rdpContext* /*context*/, rdpPointer* /*pointer*/) {
+    return TRUE;
+}
+
+extern "C" void NoopPointerFree(rdpContext* /*context*/, rdpPointer* /*pointer*/) {}
+
+extern "C" BOOL NoopPointerSet(rdpContext* /*context*/, rdpPointer* /*pointer*/) {
+    return TRUE;
+}
+
+extern "C" BOOL NoopPointerSetNull(rdpContext* /*context*/) {
+    return TRUE;
+}
+
+extern "C" BOOL NoopPointerSetDefault(rdpContext* /*context*/) {
+    return TRUE;
+}
+
+extern "C" BOOL NoopPointerSetPosition(rdpContext* /*context*/, UINT32 /*x*/, UINT32 /*y*/) {
+    return TRUE;
+}
+
+bool RegisterNoopPointer(rdpGraphics* graphics) {
+    if (graphics == nullptr) {
+        return false;
+    }
+    rdpPointer pointer{};
+    pointer.size = sizeof(rdpPointer);
+    pointer.New = NoopPointerNew;
+    pointer.Free = NoopPointerFree;
+    pointer.Set = NoopPointerSet;
+    pointer.SetNull = NoopPointerSetNull;
+    pointer.SetDefault = NoopPointerSetDefault;
+    pointer.SetPosition = NoopPointerSetPosition;
+    graphics_register_pointer(graphics, &pointer);
+    return true;
+}
+
 extern "C" void CallbackChannelConnected(void* context, const ChannelConnectedEventArgs* e) {
     auto* rdp_ctx = static_cast<rdpContext*>(context);
     auto* session = GetSession(rdp_ctx);
@@ -156,6 +297,15 @@ extern "C" BOOL CallbackClientNew(freerdp* instance, rdpContext* context) {
     if (instance == nullptr || context == nullptr) {
         return FALSE;
     }
+
+    // Disable default CLI stdio callbacks that read stdin or free settings strings on Android
+    instance->AuthenticateEx = nullptr;
+    instance->ChooseSmartcard = nullptr;
+    instance->PresentGatewayMessage = nullptr;
+    instance->LogonErrorInfo = nullptr;
+    instance->GetAccessToken = nullptr;
+    instance->RetryDialog = nullptr;
+
     instance->PreConnect = [](freerdp* inst) -> BOOL {
         auto* s = GetSession(inst);
         return (s != nullptr && s->OnPreConnect(inst)) ? TRUE : FALSE;
@@ -168,6 +318,12 @@ extern "C" BOOL CallbackClientNew(freerdp* instance, rdpContext* context) {
         auto* s = GetSession(inst);
         if (s != nullptr) {
             s->OnPostDisconnect(inst);
+        }
+    };
+    instance->PostFinalDisconnect = [](freerdp* inst) {
+        auto* s = GetSession(inst);
+        if (s != nullptr) {
+            s->OnPostFinalDisconnect(inst);
         }
     };
     instance->VerifyCertificateEx = [](freerdp* inst,
@@ -225,6 +381,24 @@ extern "C" BOOL CallbackDesktopResize(rdpContext* context) {
 
 }  // namespace
 
+jstring NewJStringFromUtf8(JNIEnv* env, const char* utf8) {
+    return Utf8ToJString(env, utf8);
+}
+
+void EnsureHomeInitializedOnce(const std::string& files_dir) {
+    if (files_dir.empty()) {
+        return;
+    }
+    std::call_once(g_home_init_once, [&files_dir]() {
+        const char* existing = getenv("HOME");
+        if (existing == nullptr || existing[0] == '\0') {
+            setenv("HOME", files_dir.c_str(), 0);
+        }
+        EnsureDirectoryTree(files_dir + "/.config/freerdp/certs");
+        EnsureDirectoryTree(files_dir + "/.config/freerdp/server");
+    });
+}
+
 RdpSessionConfig::~RdpSessionConfig() {
     if (!password.empty()) {
         OPENSSL_cleanse(password.data(), password.size());
@@ -240,27 +414,28 @@ RdpSession::RdpSession(JavaVM* vm, JNIEnv* env, jobject listener, RdpSessionConf
         listener_global_ = env->NewGlobalRef(listener);
         jclass cls = env->GetObjectClass(listener);
         if (cls != nullptr) {
-            mid_on_connecting_ = env->GetMethodID(cls, "onConnecting", "()V");
-            mid_on_connected_ = env->GetMethodID(cls, "onConnected", "(II)V");
+            mid_on_connecting_ = LookupMethodChecked(env, cls, "onConnecting", "()V");
+            mid_on_connected_ = LookupMethodChecked(env, cls, "onConnected", "(II)V");
             mid_on_disconnected_ =
-                env->GetMethodID(cls, "onDisconnected", "(Ljava/lang/String;I)V");
-            mid_on_error_ = env->GetMethodID(cls, "onError", "(Ljava/lang/String;I)V");
-            mid_on_verify_cert_ = env->GetMethodID(
+                LookupMethodChecked(env, cls, "onDisconnected", "(Ljava/lang/String;I)V");
+            mid_on_error_ = LookupMethodChecked(env, cls, "onError", "(Ljava/lang/String;I)V");
+            mid_on_verify_cert_ = LookupMethodChecked(
+                env,
                 cls,
                 "onVerifyCertificate",
                 "(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)I");
-            mid_on_video_mode_changed_ = env->GetMethodID(cls, "onVideoModeChanged", "(Z)V");
-            mid_on_sw_frame_available_ = env->GetMethodID(cls, "onSoftwareFrameAvailable", "()V");
+            mid_on_video_mode_changed_ =
+                LookupMethodChecked(env, cls, "onVideoModeChanged", "(Z)V");
+            mid_on_sw_frame_available_ =
+                LookupMethodChecked(env, cls, "onSoftwareFrameAvailable", "()V");
             mid_on_remote_clipboard_ =
-                env->GetMethodID(cls, "onRemoteClipboardText", "(Ljava/lang/String;)V");
+                LookupMethodChecked(env, cls, "onRemoteClipboardText", "(Ljava/lang/String;)V");
             env->DeleteLocalRef(cls);
         }
         ClearPendingException(env);
     }
 
-    if (!config_.files_dir.empty()) {
-        setenv("HOME", config_.files_dir.c_str(), 1);
-    }
+    EnsureHomeInitializedOnce(config_.files_dir);
 
     cliprdr_handler_ = std::make_unique<CliprdrHandler>(
         [this](const std::string& utf8_text) { NotifyRemoteClipboardText(utf8_text); });
@@ -322,7 +497,8 @@ void RdpSession::RequestDisconnect() {
 
 void RdpSession::Shutdown() {
     RequestDisconnect();
-    if (worker_thread_.joinable()) {
+    if (worker_thread_.joinable() &&
+        worker_thread_.get_id() != std::this_thread::get_id()) {
         worker_thread_.join();
     }
     DetachCodecSurface();
@@ -544,28 +720,38 @@ bool RdpSession::OnPreConnect(freerdp* instance) {
         return false;
     }
 
+    // Never fall back to FreeRDP's CLI stdin/stdout prompts on Android (stdin is /dev/null).
+    freerdp_settings_set_bool(settings, FreeRDP_UseCommonStdioCallbacks, FALSE);
+    freerdp_settings_set_uint32(settings, FreeRDP_TcpConnectTimeout, 10000);
+
+    if (!config_.files_dir.empty()) {
+        const std::string config_path = config_.files_dir + "/.config/freerdp";
+        freerdp_settings_set_string(settings, FreeRDP_HomePath, config_.files_dir.c_str());
+        freerdp_settings_set_string(settings, FreeRDP_ConfigPath, config_path.c_str());
+    }
+
     if (!freerdp_settings_set_string(settings, FreeRDP_ServerHostname, config_.host.c_str())) {
         return false;
     }
     if (!freerdp_settings_set_uint32(settings, FreeRDP_ServerPort, config_.port)) {
         return false;
     }
-    if (!config_.username.empty() &&
-        !freerdp_settings_set_string(settings, FreeRDP_Username, config_.username.c_str())) {
-        return false;
-    }
-    if (!config_.password.empty() &&
-        !freerdp_settings_set_string(settings, FreeRDP_Password, config_.password.c_str())) {
-        return false;
-    }
-    if (!config_.domain.empty() &&
-        !freerdp_settings_set_string(settings, FreeRDP_Domain, config_.domain.c_str())) {
-        return false;
-    }
+    const char* username =
+        config_.username.empty() ? "Administrator" : config_.username.c_str();
+    // Always set credentials (even an empty password) so FreeRDP never invokes
+    // an interactive AuthenticateEx prompt with a null Username/Password.
+    const bool creds_ok =
+        freerdp_settings_set_string(settings, FreeRDP_Username, username) &&
+        freerdp_settings_set_string(settings, FreeRDP_Password, config_.password.c_str()) &&
+        (config_.domain.empty() ||
+         freerdp_settings_set_string(settings, FreeRDP_Domain, config_.domain.c_str()));
 
     if (!config_.password.empty()) {
         OPENSSL_cleanse(config_.password.data(), config_.password.size());
         config_.password.clear();
+    }
+    if (!creds_ok) {
+        return false;
     }
 
     freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, config_.desktop_width);
@@ -785,6 +971,9 @@ bool RdpSession::OnPostConnect(freerdp* instance) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "gdi_init(PIXEL_FORMAT_RGBX32) failed");
         return false;
     }
+    if (!RegisterNoopPointer(instance->context->graphics)) {
+        __android_log_print(ANDROID_LOG_WARN, kTag, "graphics_register_pointer failed");
+    }
 
     rdpUpdate* update = instance->context->update;
     if (update == nullptr) {
@@ -821,12 +1010,16 @@ void RdpSession::OnPostDisconnect(freerdp* instance) {
     hw_decoder_.Reset();
     disp_context_ = nullptr;
     if (instance != nullptr) {
-        if (instance->context != nullptr && instance->context->pubSub != nullptr) {
-            PubSub_UnsubscribeChannelConnected(instance->context->pubSub, CallbackChannelConnected);
-            PubSub_UnsubscribeChannelDisconnected(
-                instance->context->pubSub, CallbackChannelDisconnected);
-        }
         gdi_free(instance);
+    }
+}
+
+void RdpSession::OnPostFinalDisconnect(freerdp* instance) {
+    if (instance != nullptr && instance->context != nullptr &&
+        instance->context->pubSub != nullptr) {
+        PubSub_UnsubscribeChannelConnected(instance->context->pubSub, CallbackChannelConnected);
+        PubSub_UnsubscribeChannelDisconnected(
+            instance->context->pubSub, CallbackChannelDisconnected);
     }
 }
 
@@ -1046,12 +1239,12 @@ DWORD RdpSession::OnVerifyCertificate(
         return 0;
     }
 
-    jstring j_host = env->NewStringUTF(host ? host : "");
-    jstring j_cn = env->NewStringUTF(common_name ? common_name : "");
-    jstring j_subj = env->NewStringUTF(subject ? subject : "");
-    jstring j_issuer = env->NewStringUTF(issuer ? issuer : "");
-    jstring j_fp = env->NewStringUTF(fingerprint ? fingerprint : "");
-    jstring j_old_fp = old_fingerprint ? env->NewStringUTF(old_fingerprint) : nullptr;
+    jstring j_host = Utf8ToJString(env, host ? host : "");
+    jstring j_cn = Utf8ToJString(env, common_name ? common_name : "");
+    jstring j_subj = Utf8ToJString(env, subject ? subject : "");
+    jstring j_issuer = Utf8ToJString(env, issuer ? issuer : "");
+    jstring j_fp = Utf8ToJString(env, fingerprint ? fingerprint : "");
+    jstring j_old_fp = old_fingerprint ? Utf8ToJString(env, old_fingerprint) : nullptr;
 
     const jint decision = env->CallIntMethod(
         listener_global_,
@@ -1309,7 +1502,7 @@ void RdpSession::NotifyDisconnected(JNIEnv* env, const std::string& reason, int3
     if (env == nullptr || listener_global_ == nullptr || mid_on_disconnected_ == nullptr) {
         return;
     }
-    jstring j_reason = env->NewStringUTF(reason.c_str());
+    jstring j_reason = Utf8ToJString(env, reason.c_str());
     env->CallVoidMethod(listener_global_, mid_on_disconnected_, j_reason, error_code);
     ClearPendingException(env);
     env->DeleteLocalRef(j_reason);
@@ -1319,7 +1512,7 @@ void RdpSession::NotifyError(JNIEnv* env, const std::string& message, int32_t er
     if (env == nullptr || listener_global_ == nullptr || mid_on_error_ == nullptr) {
         return;
     }
-    jstring j_msg = env->NewStringUTF(message.c_str());
+    jstring j_msg = Utf8ToJString(env, message.c_str());
     env->CallVoidMethod(listener_global_, mid_on_error_, j_msg, error_code);
     ClearPendingException(env);
     env->DeleteLocalRef(j_msg);
@@ -1348,7 +1541,7 @@ void RdpSession::NotifyRemoteClipboardText(const std::string& utf8_text) {
     if (env == nullptr || listener_global_ == nullptr || mid_on_remote_clipboard_ == nullptr) {
         return;
     }
-    jstring j_text = env->NewStringUTF(utf8_text.c_str());
+    jstring j_text = Utf8ToJString(env, utf8_text.c_str());
     env->CallVoidMethod(listener_global_, mid_on_remote_clipboard_, j_text);
     ClearPendingException(env);
     env->DeleteLocalRef(j_text);

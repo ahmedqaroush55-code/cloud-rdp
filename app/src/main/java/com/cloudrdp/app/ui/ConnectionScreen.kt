@@ -1,5 +1,9 @@
 package com.cloudrdp.app.ui
 
+import androidx.compose.ui.text.AnnotatedString
+
+import androidx.compose.ui.platform.LocalClipboardManager
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -63,6 +67,8 @@ fun ConnectionScreen(
     onDeleteSaved: (String) -> Unit,
     onSaveProfile: (profile: ServerProfile, connectAfterSave: Boolean) -> Unit,
     onQuickConnectEphemeral: (ServerProfile) -> Unit,
+    crashReport: String? = null,
+    onDismissCrashReport: () -> Unit = {},
 ) {
     var editingProfileId by rememberSaveable { mutableStateOf<String?>(null) }
     var displayName by rememberSaveable { mutableStateOf("") }
@@ -137,10 +143,15 @@ fun ConnectionScreen(
         localValidationError = null
     }
 
-    fun buildValidatedProfile(): ServerProfile? {
+    fun buildValidatedProfile(forConnect: Boolean = true): ServerProfile? {
         val trimmedHost = host.trim()
         if (trimmedHost.isEmpty()) {
             localValidationError = "Remote Windows host or IP is required."
+            return null
+        }
+        if (forConnect && requireNla && password.isEmpty()) {
+            localValidationError = "CredSSP/NLA requires your Windows password before connecting — " +
+                "enter the password, or turn off 'Enforce CredSSP / NLA' if your server has NLA disabled."
             return null
         }
         val parsedPort = port.trim().toIntOrNull()
@@ -257,6 +268,41 @@ fun ConnectionScreen(
                         if (uiNotice != null) {
                             TextButton(onClick = onClearNotice) {
                                 Text("OK")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (crashReport != null) {
+                val clipboard = LocalClipboardManager.current
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF2D1218)),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "The app closed unexpectedly last time — crash report:",
+                            color = Color(0xFFFCA5A5),
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = crashReport.take(1_500),
+                            color = Color(0xFFFECACA),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = {
+                                runCatching { clipboard.setText(AnnotatedString(crashReport)) }
+                            }) {
+                                Text("Copy report")
+                            }
+                            TextButton(onClick = onDismissCrashReport) {
+                                Text("Dismiss")
                             }
                         }
                     }
@@ -599,7 +645,8 @@ fun ConnectionScreen(
                     ) {
                         OutlinedButton(
                             onClick = {
-                                val built = buildValidatedProfile() ?: return@OutlinedButton
+                                val built = buildValidatedProfile(forConnect = false)
+                                    ?: return@OutlinedButton
                                 onSaveProfile(built, false)
                                 resetForm()
                             },

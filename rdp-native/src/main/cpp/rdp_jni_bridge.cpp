@@ -135,7 +135,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeGetFreeRdpVersion(
     JNIEnv* env,
     jobject /*thiz*/) {
-    return env->NewStringUTF(SafeStr(freerdp_get_version_string()));
+    return cloudrdp::NewJStringFromUtf8(env, SafeStr(freerdp_get_version_string()));
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -151,7 +151,15 @@ Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeGetBuildConfigSummary(
         << "\n"
         << SafeStr(freerdp_get_build_config());
     const std::string summary = oss.str();
-    return env->NewStringUTF(summary.c_str());
+    return cloudrdp::NewJStringFromUtf8(env, summary.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cloudrdp_nativeengine_FreeRdpBridge_nativeInitEnvironment(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jstring files_dir) {
+    cloudrdp::EnsureHomeInitializedOnce(JStringToStdString(env, files_dir));
 }
 
 extern "C" JNIEXPORT jlong JNICALL

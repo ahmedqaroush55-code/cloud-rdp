@@ -56,6 +56,31 @@ object FreeRdpBridge {
         }
     }
 
+    @Volatile
+    private var environmentInitialized = false
+
+    /**
+     * Initializes process-wide native environment (HOME + FreeRDP config dirs) exactly once.
+     * Must be called at app startup, before any GLSurfaceView/GLThread exists, so that
+     * `setenv()` never races with EGL driver `getenv()` calls.
+     */
+    suspend fun initEnvironment(
+        filesDir: String,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ) {
+        if (environmentInitialized) return
+        withContext(ioDispatcher) {
+            ensureLoaded(ioDispatcher)
+            assertWorkerThread()
+            loadMutex.withLock {
+                if (!environmentInitialized) {
+                    nativeInitEnvironment(filesDir)
+                    environmentInitialized = true
+                }
+            }
+        }
+    }
+
     suspend fun getFreeRdpVersion(ioDispatcher: CoroutineDispatcher = Dispatchers.IO): String =
         withContext(ioDispatcher) {
             ensureLoaded(ioDispatcher)
@@ -249,6 +274,7 @@ object FreeRdpBridge {
             nativeGetSessionRttMs(handle)
         }
 
+    private external fun nativeInitEnvironment(filesDir: String)
     private external fun nativeGetFreeRdpVersion(): String
     private external fun nativeGetBuildConfigSummary(): String
 

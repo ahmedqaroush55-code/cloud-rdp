@@ -12,7 +12,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
@@ -28,6 +37,7 @@ import com.cloudrdp.nativeengine.RdpSessionState
 
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        CrashDiagnostics.install(applicationContext)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
@@ -61,6 +71,18 @@ fun CloudRdpAppRoot(
     val isSessionActive = sessionState is RdpSessionState.Connecting ||
         sessionState is RdpSessionState.Connected ||
         sessionState is RdpSessionState.Reconnecting
+
+    val connectionFormStateHolder = rememberSaveableStateHolder()
+
+    // Surface the previous crash (JVM or native) so it can be copied and shared.
+    val appContext = activity.applicationContext
+    val scope = rememberCoroutineScope()
+    var crashReport by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        crashReport = withContext(Dispatchers.IO) {
+            runCatching { CrashDiagnostics.loadPendingReport(appContext) }.getOrNull()
+        }
+    }
 
     val view = LocalView.current
     DisposableEffect(isSessionActive) {
@@ -101,6 +123,8 @@ fun CloudRdpAppRoot(
             onDisconnect = vm::disconnectSession,
         )
     } else {
+        // Keep the form (host/IP, username, ...) across Connect -> failure round-trips.
+        connectionFormStateHolder.SaveableStateProvider("connection_form") {
         ConnectionScreen(
             sessionState = sessionState,
             savedProfiles = savedProfiles,
@@ -114,7 +138,15 @@ fun CloudRdpAppRoot(
             onDeleteSaved = vm::deleteSavedProfile,
             onSaveProfile = vm::saveProfileToVault,
             onQuickConnectEphemeral = vm::startEphemeralSession,
+            crashReport = crashReport,
+            onDismissCrashReport = {
+                crashReport = null
+                scope.launch(Dispatchers.IO) {
+                    runCatching { CrashDiagnostics.markReportSeen(appContext) }
+                }
+            },
         )
+        }
     }
 
     // Explicit MITM Security Warning Dialog when a pinned server's certificate changes unexpectedly

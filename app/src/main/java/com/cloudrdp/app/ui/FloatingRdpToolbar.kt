@@ -79,7 +79,7 @@ fun FloatingRdpToolbar(
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var dockedRight by rememberSaveable { mutableStateOf(true) }
-    var verticalFraction by rememberSaveable { mutableFloatStateOf(0.16f) }
+    var verticalFraction by rememberSaveable { mutableStateOf(0.16f) }
     var macrosMenuOpen by remember { mutableStateOf(false) }
 
     BoxWithConstraints(

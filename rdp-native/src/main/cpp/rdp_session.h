@@ -42,6 +42,9 @@ struct RdpSessionConfig {
     ~RdpSessionConfig();
 };
 
+void EnsureHomeInitializedOnce(const std::string& files_dir);
+jstring NewJStringFromUtf8(JNIEnv* env, const char* utf8);
+
 class RdpSession {
 public:
     RdpSession(JavaVM* vm, JNIEnv* env, jobject listener, RdpSessionConfig config);
@@ -92,6 +95,7 @@ public:
     bool OnPreConnect(freerdp* instance);
     bool OnPostConnect(freerdp* instance);
     void OnPostDisconnect(freerdp* instance);
+    void OnPostFinalDisconnect(freerdp* instance);
     bool OnBeginPaint(rdpContext* context);
     bool OnEndPaint(rdpContext* context);
     bool OnDesktopResize(rdpContext* context);

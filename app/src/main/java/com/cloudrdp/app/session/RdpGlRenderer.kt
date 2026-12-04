@@ -26,7 +26,12 @@ import kotlin.math.roundToInt
 class RdpGlRenderer(
     private val onRequestRender: () -> Unit,
     private val onCodecSurfaceReady: (Surface) -> Unit,
-    private val onCodecSurfaceReleased: () -> Unit,
+    /**
+     * Invoked with the old producer [Surface] and a callback that releases the consumer
+     * [SurfaceTexture]. The receiver must detach the surface from native code first and only
+     * then release both, so `Surface.release()` never races `ANativeWindow_fromSurface`.
+     */
+    private val onCodecSurfaceReleased: (Surface, () -> Unit) -> Unit,
     private val videoModeProvider: () -> VideoPipelineMode,
     private val desktopSizeProvider: () -> Pair<Int, Int>,
     private val uploadSoftwareTexture: (texId: Int) -> Boolean,
@@ -217,11 +222,16 @@ class RdpGlRenderer(
         val oldSt = surfaceTexture
         codecSurface = null
         surfaceTexture = null
+        val releaseConsumer: () -> Unit = { runCatching { oldSt?.release() } }
         if (oldSurface != null) {
-            onCodecSurfaceReleased()
-            oldSurface.release()
+            val handedOff = runCatching { onCodecSurfaceReleased(oldSurface, releaseConsumer) }.isSuccess
+            if (!handedOff) {
+                runCatching { oldSurface.release() }
+                releaseConsumer()
+            }
+        } else {
+            releaseConsumer()
         }
-        oldSt?.release()
     }
 
     private fun drawQuad(

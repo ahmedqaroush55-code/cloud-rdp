@@ -25,6 +25,7 @@ android {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    api(libs.androidx.fragment.ktx)
     api(libs.androidx.biometric)
     implementation(libs.hierynomus.sshj)
     implementation(libs.kotlinx.coroutines.core)

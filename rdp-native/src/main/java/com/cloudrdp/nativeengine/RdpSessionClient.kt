@@ -156,7 +156,15 @@ class RdpSessionClient(
     init {
         scope.launch {
             for (cmd in commandChannel) {
-                runCatching { cmd() }
+                runCatching { cmd() }.onFailure { err ->
+                    if (err is kotlinx.coroutines.CancellationException) throw err
+                    android.util.Log.e("RdpSessionClient", "Session command failed", err)
+                    if (!suppressDropEvents) {
+                        _transportDropSignal.tryEmit(
+                            "Internal session error: ${err.message ?: err::class.java.simpleName}" to -501,
+                        )
+                    }
+                }
             }
         }
         scope.launch(baseDispatcher) {
@@ -296,6 +304,14 @@ class RdpSessionClient(
                         oldFingerprint = oldFingerprint,
                     )
 
+                    return runCatching { verifyCertificateBlocking(certInfo) }
+                        .onFailure {
+                            android.util.Log.e("RdpSessionClient", "Certificate verification failed", it)
+                        }
+                        .getOrDefault(0)
+                }
+
+                private fun verifyCertificateBlocking(certInfo: RdpCertificateInfo): Int {
                     if (evaluateCertificate != null) {
                         val gate = runBlocking { evaluateCertificate(certInfo) }
                         when (gate) {
@@ -411,13 +427,28 @@ class RdpSessionClient(
         }
     }
 
-    fun detachCodecSurface() {
-        latestCodecSurface = null
-        commandChannel.trySend {
-            val handle = activeHandle
-            if (handle != 0L) {
-                FreeRdpBridge.detachCodecSurface(handle, ioLane)
+    /**
+     * Detaches the codec surface on the serialized IO lane and only then releases
+     * [surfaceToRelease], so `Surface.release()` can never race `ANativeWindow_fromSurface`.
+     */
+    fun detachCodecSurface(surfaceToRelease: Surface? = null, afterRelease: (() -> Unit)? = null) {
+        if (surfaceToRelease == null || latestCodecSurface === surfaceToRelease) {
+            latestCodecSurface = null
+        }
+        val sent = commandChannel.trySend {
+            try {
+                val handle = activeHandle
+                if (handle != 0L) {
+                    FreeRdpBridge.detachCodecSurface(handle, ioLane)
+                }
+            } finally {
+                runCatching { surfaceToRelease?.release() }
+                runCatching { afterRelease?.invoke() }
             }
+        }
+        if (sent.isFailure) {
+            runCatching { surfaceToRelease?.release() }
+            runCatching { afterRelease?.invoke() }
         }
     }
 

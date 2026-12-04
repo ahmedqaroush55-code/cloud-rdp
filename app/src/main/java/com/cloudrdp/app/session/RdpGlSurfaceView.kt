@@ -43,7 +43,7 @@ data class OverlayPointerUiState(
 class RdpGlSurfaceView(
     context: Context,
     onCodecSurfaceReady: (Surface) -> Unit,
-    onCodecSurfaceReleased: () -> Unit,
+    onCodecSurfaceReleased: (Surface, () -> Unit) -> Unit,
     videoModeProvider: () -> VideoPipelineMode,
     uploadSoftwareTexture: (texId: Int) -> Boolean,
     private val onViewportSizeChanged: (widthPx: Int, heightPx: Int) -> Unit,
@@ -133,8 +133,10 @@ class RdpGlSurfaceView(
 
     override fun onDetachedFromWindow() {
         removeCallbacks(longPressRunnable)
-        glRenderer.releaseResources()
+        // GLSurfaceView.onDetachedFromWindow() stops and joins the GLThread. Only after that is it
+        // safe to release the SurfaceTexture/Surface that onDrawFrame() may still be touching.
         super.onDetachedFromWindow()
+        glRenderer.releaseResources()
     }
 
     @SuppressLint("ClickableViewAccessibility")
