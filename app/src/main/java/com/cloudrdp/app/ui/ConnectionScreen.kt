@@ -3,7 +3,7 @@ package com.cloudrdp.app.ui
 import androidx.compose.ui.text.AnnotatedString
 
 import androidx.compose.ui.platform.LocalClipboardManager
-
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -44,6 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.cloudrdp.app.ConnectionFormDraft
+import com.cloudrdp.app.CrashDiagnostics
 import com.cloudrdp.app.ResolutionPreset
 import com.cloudrdp.nativeengine.NativeEngineInfo
 import com.cloudrdp.nativeengine.RdpSessionState
@@ -61,6 +63,8 @@ fun ConnectionScreen(
     savedProfiles: List<ServerProfileSummary>,
     uiNotice: String?,
     engineInfo: NativeEngineInfo?,
+    formDraft: ConnectionFormDraft = ConnectionFormDraft(),
+    onFormDraftChange: (ConnectionFormDraft) -> Unit = {},
     onClearNotice: () -> Unit,
     onConnectSaved: (ServerProfileSummary) -> Unit,
     onEditSaved: (ServerProfileSummary, (ServerProfile) -> Unit) -> Unit,
@@ -70,18 +74,21 @@ fun ConnectionScreen(
     crashReport: String? = null,
     onDismissCrashReport: () -> Unit = {},
 ) {
+    val context = LocalContext.current
     var editingProfileId by rememberSaveable { mutableStateOf<String?>(null) }
     var displayName by rememberSaveable { mutableStateOf("") }
-    var host by rememberSaveable { mutableStateOf("") }
-    var port by rememberSaveable { mutableStateOf("3389") }
-    var username by rememberSaveable { mutableStateOf("Administrator") }
+    var host by rememberSaveable { mutableStateOf(formDraft.host) }
+    var port by rememberSaveable { mutableStateOf(formDraft.port) }
+    var username by rememberSaveable { mutableStateOf(formDraft.username) }
     // Strict Guardrail #4: Never persist plaintext secrets in Bundle/SharedPreferences
     var password by remember { mutableStateOf("") }
-    var domain by rememberSaveable { mutableStateOf("") }
-    var selectedPreset by rememberSaveable { mutableStateOf(ResolutionPreset.HD_720P) }
+    var domain by rememberSaveable { mutableStateOf(formDraft.domain) }
+    var presetName by rememberSaveable { mutableStateOf(formDraft.presetName) }
+    val selectedPreset = ResolutionPreset.entries.firstOrNull { it.name == presetName }
+        ?: ResolutionPreset.HD_720P
 
-    var requireNla by rememberSaveable { mutableStateOf(true) }
-    var allowLegacyTls by rememberSaveable { mutableStateOf(false) }
+    var requireNla by rememberSaveable { mutableStateOf(formDraft.requireNla) }
+    var allowLegacyTls by rememberSaveable { mutableStateOf(formDraft.allowLegacyTls) }
     var requireBiometric by rememberSaveable { mutableStateOf(false) }
 
     // Built-in SSH Port-Forwarding Tunnel fields
@@ -89,7 +96,9 @@ fun ConnectionScreen(
     var sshHost by rememberSaveable { mutableStateOf("") }
     var sshPort by rememberSaveable { mutableStateOf("22") }
     var sshUsername by rememberSaveable { mutableStateOf("ubuntu") }
-    var sshAuthMode by rememberSaveable { mutableStateOf(SshAuthMode.PRIVATE_KEY) }
+    var sshAuthModeName by rememberSaveable { mutableStateOf(SshAuthMode.PRIVATE_KEY.name) }
+    val sshAuthMode = SshAuthMode.entries.firstOrNull { it.name == sshAuthModeName }
+        ?: SshAuthMode.PRIVATE_KEY
     var sshPassword by remember { mutableStateOf("") }
     var sshPrivateKeyPem by remember { mutableStateOf("") }
     var sshKeyPassphrase by remember { mutableStateOf("") }
@@ -98,7 +107,30 @@ fun ConnectionScreen(
     var localValidationError by remember { mutableStateOf<String?>(null) }
     var showEngineDetails by rememberSaveable { mutableStateOf(false) }
 
+    fun syncDraft(
+        nextHost: String = host,
+        nextPort: String = port,
+        nextUsername: String = username,
+        nextDomain: String = domain,
+        nextPresetName: String = presetName,
+        nextRequireNla: Boolean = requireNla,
+        nextAllowLegacyTls: Boolean = allowLegacyTls,
+    ) {
+        onFormDraftChange(
+            ConnectionFormDraft(
+                host = nextHost,
+                port = nextPort,
+                username = nextUsername,
+                domain = nextDomain,
+                presetName = nextPresetName,
+                requireNla = nextRequireNla,
+                allowLegacyTls = nextAllowLegacyTls,
+            ),
+        )
+    }
+
     fun populateForm(p: ServerProfile) {
+        val nextPreset = ResolutionPreset.fromDimensions(p.desktopWidth, p.desktopHeight).name
         editingProfileId = p.id
         displayName = p.displayName
         host = p.host
@@ -106,7 +138,7 @@ fun ConnectionScreen(
         username = p.username
         password = p.password
         domain = p.domain
-        selectedPreset = ResolutionPreset.fromDimensions(p.desktopWidth, p.desktopHeight)
+        presetName = nextPreset
         requireNla = p.policy.requireNla
         allowLegacyTls = p.policy.allowLegacyTls
         requireBiometric = p.policy.requireBiometricUnlock
@@ -114,12 +146,21 @@ fun ConnectionScreen(
         sshHost = p.sshTunnel.sshHost
         sshPort = p.sshTunnel.sshPort.toString()
         sshUsername = p.sshTunnel.sshUsername
-        sshAuthMode = p.sshTunnel.authMode
+        sshAuthModeName = p.sshTunnel.authMode.name
         sshPassword = p.sshTunnel.sshPassword
         sshPrivateKeyPem = p.sshTunnel.sshPrivateKeyPem
         sshKeyPassphrase = p.sshTunnel.sshKeyPassphrase
         sshHostPin = p.sshTunnel.pinnedHostKeySha256
         localValidationError = null
+        syncDraft(
+            nextHost = p.host,
+            nextPort = p.port.toString(),
+            nextUsername = p.username,
+            nextDomain = p.domain,
+            nextPresetName = nextPreset,
+            nextRequireNla = p.policy.requireNla,
+            nextAllowLegacyTls = p.policy.allowLegacyTls,
+        )
     }
 
     fun resetForm() {
@@ -130,17 +171,20 @@ fun ConnectionScreen(
         username = "Administrator"
         password = ""
         domain = ""
+        presetName = ResolutionPreset.HD_720P.name
         requireNla = true
         allowLegacyTls = false
         requireBiometric = false
         sshEnabled = false
         sshHost = ""
         sshPort = "22"
+        sshAuthModeName = SshAuthMode.PRIVATE_KEY.name
         sshPassword = ""
         sshPrivateKeyPem = ""
         sshKeyPassphrase = ""
         sshHostPin = ""
         localValidationError = null
+        onFormDraftChange(ConnectionFormDraft())
     }
 
     fun buildValidatedProfile(forConnect: Boolean = true): ServerProfile? {
@@ -290,7 +334,7 @@ fun ConnectionScreen(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = crashReport.take(1_500),
+                            text = crashReport.take(3_500),
                             color = Color(0xFFFECACA),
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
@@ -355,7 +399,10 @@ fun ConnectionScreen(
                                         }
                                     }
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Button(onClick = { onConnectSaved(item) }) {
+                                        Button(onClick = {
+                                            CrashDiagnostics.breadcrumb(context, "ui:connect_clicked mode=saved")
+                                            onConnectSaved(item)
+                                        }) {
                                             Text(if (item.requireBiometricUnlock) "Unlock & Connect" else "Connect")
                                         }
                                         OutlinedButton(onClick = {
@@ -418,6 +465,7 @@ fun ConnectionScreen(
                             onValueChange = {
                                 host = it
                                 localValidationError = null
+                                syncDraft(nextHost = it)
                             },
                             label = { Text("RDP Host / Private IP") },
                             placeholder = { Text("10.0.1.25") },
@@ -429,6 +477,7 @@ fun ConnectionScreen(
                             onValueChange = {
                                 port = it
                                 localValidationError = null
+                                syncDraft(nextPort = it)
                             },
                             label = { Text("Port") },
                             singleLine = true,
@@ -439,7 +488,10 @@ fun ConnectionScreen(
 
                     OutlinedTextField(
                         value = username,
-                        onValueChange = { username = it },
+                        onValueChange = {
+                            username = it
+                            syncDraft(nextUsername = it)
+                        },
                         label = { Text("Windows Username") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -457,7 +509,10 @@ fun ConnectionScreen(
 
                     OutlinedTextField(
                         value = domain,
-                        onValueChange = { domain = it },
+                        onValueChange = {
+                            domain = it
+                            syncDraft(nextDomain = it)
+                        },
                         label = { Text("Domain (optional)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -468,7 +523,10 @@ fun ConnectionScreen(
                         ResolutionPreset.entries.forEach { preset ->
                             FilterChip(
                                 selected = selectedPreset == preset,
-                                onClick = { selectedPreset = preset },
+                                onClick = {
+                                    presetName = preset.name
+                                    syncDraft(nextPresetName = preset.name)
+                                },
                                 label = { Text("${preset.width}×${preset.height}") },
                             )
                         }
@@ -487,8 +545,11 @@ fun ConnectionScreen(
                         Switch(
                             checked = requireNla,
                             onCheckedChange = { checked ->
+                                val nextTls = if (!checked) true else allowLegacyTls
                                 requireNla = checked
-                                if (!checked) allowLegacyTls = true
+                                allowLegacyTls = nextTls
+                                localValidationError = null
+                                syncDraft(nextRequireNla = checked, nextAllowLegacyTls = nextTls)
                             },
                         )
                     }
@@ -505,8 +566,11 @@ fun ConnectionScreen(
                         Switch(
                             checked = allowLegacyTls,
                             onCheckedChange = { checked ->
+                                val nextNla = if (!checked && !requireNla) true else requireNla
                                 allowLegacyTls = checked
-                                if (!checked && !requireNla) requireNla = true
+                                requireNla = nextNla
+                                localValidationError = null
+                                syncDraft(nextRequireNla = nextNla, nextAllowLegacyTls = checked)
                             },
                         )
                     }
@@ -575,12 +639,12 @@ fun ConnectionScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(
                                 selected = sshAuthMode == SshAuthMode.PRIVATE_KEY,
-                                onClick = { sshAuthMode = SshAuthMode.PRIVATE_KEY },
+                                onClick = { sshAuthModeName = SshAuthMode.PRIVATE_KEY.name },
                                 label = { Text("SSH Private Key") },
                             )
                             FilterChip(
                                 selected = sshAuthMode == SshAuthMode.PASSWORD,
-                                onClick = { sshAuthMode = SshAuthMode.PASSWORD },
+                                onClick = { sshAuthModeName = SshAuthMode.PASSWORD.name },
                                 label = { Text("SSH Password") },
                             )
                         }
@@ -627,8 +691,13 @@ fun ConnectionScreen(
                     Button(
                         onClick = {
                             val built = buildValidatedProfile() ?: return@Button
+                            CrashDiagnostics.breadcrumb(context, "ui:connect_clicked mode=save_and_connect")
                             onSaveProfile(built, true)
-                            resetForm()
+                            editingProfileId = null
+                            password = ""
+                            sshPassword = ""
+                            sshPrivateKeyPem = ""
+                            sshKeyPassphrase = ""
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -657,6 +726,7 @@ fun ConnectionScreen(
                         OutlinedButton(
                             onClick = {
                                 val built = buildValidatedProfile() ?: return@OutlinedButton
+                                CrashDiagnostics.breadcrumb(context, "ui:connect_clicked mode=quick_connect")
                                 onQuickConnectEphemeral(built)
                                 password = ""
                                 sshPassword = ""

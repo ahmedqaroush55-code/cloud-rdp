@@ -60,6 +60,16 @@ enum class ResolutionPreset(val label: String, val width: Int, val height: Int) 
 
 private const val TAG = "SessionViewModel"
 
+data class ConnectionFormDraft(
+    val host: String = "",
+    val port: String = "3389",
+    val username: String = "Administrator",
+    val domain: String = "",
+    val presetName: String = ResolutionPreset.HD_720P.name,
+    val requireNla: Boolean = true,
+    val allowLegacyTls: Boolean = false,
+)
+
 data class MitmWarningDialogState(
     val host: String,
     val port: Int,
@@ -133,6 +143,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     private val _uiNotice = MutableStateFlow<String?>(null)
     val uiNotice: StateFlow<String?> = _uiNotice.asStateFlow()
+
+    private val _formDraft = MutableStateFlow(ConnectionFormDraft())
+    val formDraft: StateFlow<ConnectionFormDraft> = _formDraft.asStateFlow()
 
     private val _engineInfo = MutableStateFlow<NativeEngineInfo?>(null)
     val engineInfo: StateFlow<NativeEngineInfo?> = _engineInfo.asStateFlow()
@@ -316,11 +329,30 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun updateFormDraft(draft: ConnectionFormDraft) {
+        _formDraft.value = draft
+    }
+
+    fun onFatalRenderError(details: String) {
+        Log.e(TAG, "Fatal OpenGL renderer error: $details")
+        CrashDiagnostics.breadcrumb(getApplication(), "vm:onFatalRenderError:$details")
+        userRequestedDisconnect = true
+        wasConnectedOnce = false
+        reconnectJob?.cancel()
+        reconnectJob = null
+        closeSshTunnelAsync()
+        sessionClient.failTerminal("Display renderer error: $details", -502)
+    }
+
     private suspend fun beginNewSession(profile: ServerProfile) {
         runCatching { beginNewSessionUnsafe(profile) }
             .onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
                 Log.e(TAG, "beginNewSession failed", err)
+                CrashDiagnostics.breadcrumb(
+                    getApplication(),
+                    "vm:beginNewSession:FAILED:${err::class.java.simpleName}:${err.message}",
+                )
                 closeSshTunnelAsync()
                 val msg = "Connect failed: ${err.message ?: err::class.java.simpleName}"
                 _uiNotice.value = msg
@@ -329,7 +361,17 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun beginNewSessionUnsafe(profile: ServerProfile) {
+        val appCtx = getApplication<Application>()
+        CrashDiagnostics.ensureInstalled(appCtx)
+        CrashDiagnostics.resetBreadcrumbsForNewAttempt(appCtx)
+        CrashDiagnostics.breadcrumb(
+            appCtx,
+            "vm:beginNewSession host=${profile.host}:${profile.port} nla=${profile.policy.requireNla} ssh=${profile.sshTunnel.enabled}",
+        )
+
         nativeEnvInitJob.join()
+        CrashDiagnostics.breadcrumb(appCtx, "vm:nativeEnvInitJob:joined")
+
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectTracker.reset()
@@ -339,7 +381,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         _uiNotice.value = null
 
         activeSessionFile.delete()
+        CrashDiagnostics.breadcrumb(appCtx, "vm:activeSessionBox:upsert:start")
         activeSessionBox.upsertProfile(profile)
+        CrashDiagnostics.breadcrumb(appCtx, "vm:activeSessionBox:upsert:ok")
         activeEphemeralId = profile.id
 
         _modifierStates.value = stickyModifierController.releaseAllActiveModifiers()
@@ -386,6 +430,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun connectInternal(profile: ServerProfile, preserveReconnectingUi: Boolean) {
+        val appCtx = getApplication<Application>()
         closeSshTunnelInternal()
 
         var targetHost = profile.host.trim()
@@ -397,6 +442,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 // Show connecting state immediately while SSH port-forwarding initializes
                 _uiNotice.value = null
             }
+            CrashDiagnostics.breadcrumb(appCtx, "vm:sshTunnel:open:start")
             val tunnelResult = runCatching {
                 SshPortForwardTunnel.open(
                     tunnelConfig = profile.sshTunnel,
@@ -406,6 +452,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             }
             val tunnel = tunnelResult.getOrElse { err ->
                 val msg = "SSH tunnel failed: ${err.message ?: err::class.java.simpleName}"
+                CrashDiagnostics.breadcrumb(appCtx, "vm:sshTunnel:open:failed:$msg")
                 if (preserveReconnectingUi && wasConnectedOnce && !userRequestedDisconnect) {
                     scheduleNextSilentReconnect(msg, -200)
                 } else {
@@ -413,6 +460,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 }
                 return
             }
+            CrashDiagnostics.breadcrumb(appCtx, "vm:sshTunnel:open:ok")
             activeSshTunnel = tunnel
             targetHost = tunnel.localHost
             targetPort = tunnel.localPort
@@ -433,6 +481,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             filesDirPath = filesDirPath,
         )
 
+        CrashDiagnostics.breadcrumb(appCtx, "vm:sessionClient.connect:call")
         sessionClient.connect(
             config = config,
             viaSshTunnel = viaSsh,
@@ -478,6 +527,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
         )
+        CrashDiagnostics.breadcrumb(appCtx, "vm:sessionClient.connect:dispatched")
     }
 
     fun disconnectSession() {

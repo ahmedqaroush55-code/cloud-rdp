@@ -1,11 +1,14 @@
 package com.cloudrdp.app.session
 
+import android.content.Context
 import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.util.Log
 import android.view.Surface
+import com.cloudrdp.app.CrashDiagnostics
 import com.cloudrdp.input.ViewportCoordinateMapper
 import com.cloudrdp.nativeengine.VideoPipelineMode
 import java.nio.ByteBuffer
@@ -24,6 +27,7 @@ import kotlin.math.roundToInt
  * Applies [uViewportMatrix] on GPU so real-time pinch-to-zoom and panning run at 60fps with zero CPU cost.
  */
 class RdpGlRenderer(
+    private val appContext: Context,
     private val onRequestRender: () -> Unit,
     private val onCodecSurfaceReady: (Surface) -> Unit,
     /**
@@ -35,6 +39,7 @@ class RdpGlRenderer(
     private val videoModeProvider: () -> VideoPipelineMode,
     private val desktopSizeProvider: () -> Pair<Int, Int>,
     private val uploadSoftwareTexture: (texId: Int) -> Boolean,
+    private val onFatalGlError: (String) -> Unit,
 ) : GLSurfaceView.Renderer {
 
     private val quadVertices: FloatBuffer = ByteBuffer
@@ -66,6 +71,9 @@ class RdpGlRenderer(
 
     private val oesFrameAvailable = AtomicBoolean(false)
 
+    @Volatile
+    private var fatalReported = false
+
     private var surfaceWidth: Int = 1
     private var surfaceHeight: Int = 1
 
@@ -81,6 +89,18 @@ class RdpGlRenderer(
     private val matrixLock = Any()
     private val pendingViewportMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
 
+    private fun reportFatalOnce(where: String, t: Throwable) {
+        Log.e("RdpGlRenderer", "GL failure in $where", t)
+        CrashDiagnostics.breadcrumb(appContext, "gl:ERROR:$where:${t::class.java.simpleName}:${t.message}")
+        if (!fatalReported) {
+            fatalReported = true
+            runCatching { onFatalGlError("$where: ${t::class.java.simpleName}: ${t.message}") }
+        }
+    }
+
+    private fun safeRoundPx(value: Float, fallback: Int = 0): Int =
+        if (!value.isNaN() && value.isFinite()) value.roundToInt() else fallback
+
     /**
      * Updates the GPU 2D zoom/pan transformation matrix (thread-safe).
      */
@@ -94,122 +114,137 @@ class RdpGlRenderer(
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        GLES20.glClearColor(0.03f, 0.05f, 0.09f, 1.0f)
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        CrashDiagnostics.installOnCurrentThread(appContext)
+        CrashDiagnostics.breadcrumb(appContext, "gl:onSurfaceCreated:start")
+        try {
+            GLES20.glClearColor(0.03f, 0.05f, 0.09f, 1.0f)
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
 
-        oesProgram = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER_OES)
-        swProgram = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER_2D)
+            oesProgram = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER_OES)
+            swProgram = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER_2D)
 
-        val textures = IntArray(2)
-        GLES20.glGenTextures(2, textures, 0)
-        oesTexId = textures[0]
-        swTexId = textures[1]
-        hasValidSwTexture = false
+            val textures = IntArray(2)
+            GLES20.glGenTextures(2, textures, 0)
+            oesTexId = textures[0]
+            swTexId = textures[1]
+            hasValidSwTexture = false
 
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
-        GLES20.glTexParameteri(
-            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-            GLES20.GL_TEXTURE_MIN_FILTER,
-            GLES20.GL_LINEAR,
-        )
-        GLES20.glTexParameteri(
-            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-            GLES20.GL_TEXTURE_MAG_FILTER,
-            GLES20.GL_LINEAR,
-        )
-        GLES20.glTexParameteri(
-            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-            GLES20.GL_TEXTURE_WRAP_S,
-            GLES20.GL_CLAMP_TO_EDGE,
-        )
-        GLES20.glTexParameteri(
-            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-            GLES20.GL_TEXTURE_WRAP_T,
-            GLES20.GL_CLAMP_TO_EDGE,
-        )
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+            GLES20.glTexParameteri(
+                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                GLES20.GL_TEXTURE_MIN_FILTER,
+                GLES20.GL_LINEAR,
+            )
+            GLES20.glTexParameteri(
+                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                GLES20.GL_TEXTURE_MAG_FILTER,
+                GLES20.GL_LINEAR,
+            )
+            GLES20.glTexParameteri(
+                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                GLES20.GL_TEXTURE_WRAP_S,
+                GLES20.GL_CLAMP_TO_EDGE,
+            )
+            GLES20.glTexParameteri(
+                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                GLES20.GL_TEXTURE_WRAP_T,
+                GLES20.GL_CLAMP_TO_EDGE,
+            )
 
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, swTexId)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(
-            GLES20.GL_TEXTURE_2D,
-            GLES20.GL_TEXTURE_WRAP_S,
-            GLES20.GL_CLAMP_TO_EDGE,
-        )
-        GLES20.glTexParameteri(
-            GLES20.GL_TEXTURE_2D,
-            GLES20.GL_TEXTURE_WRAP_T,
-            GLES20.GL_CLAMP_TO_EDGE,
-        )
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, swTexId)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(
+                GLES20.GL_TEXTURE_2D,
+                GLES20.GL_TEXTURE_WRAP_S,
+                GLES20.GL_CLAMP_TO_EDGE,
+            )
+            GLES20.glTexParameteri(
+                GLES20.GL_TEXTURE_2D,
+                GLES20.GL_TEXTURE_WRAP_T,
+                GLES20.GL_CLAMP_TO_EDGE,
+            )
 
-        releaseCodecSurfaceInternal()
-        val st = SurfaceTexture(oesTexId).apply {
-            setOnFrameAvailableListener {
-                oesFrameAvailable.set(true)
-                onRequestRender()
+            releaseCodecSurfaceInternal()
+            val st = SurfaceTexture(oesTexId).apply {
+                setOnFrameAvailableListener {
+                    oesFrameAvailable.set(true)
+                    onRequestRender()
+                }
             }
+            val surf = Surface(st)
+            surfaceTexture = st
+            codecSurface = surf
+            onCodecSurfaceReady(surf)
+            CrashDiagnostics.breadcrumb(appContext, "gl:onSurfaceCreated:ok")
+        } catch (t: Throwable) {
+            reportFatalOnce("onSurfaceCreated", t)
         }
-        val surf = Surface(st)
-        surfaceTexture = st
-        codecSurface = surf
-        onCodecSurfaceReady(surf)
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-        surfaceWidth = width.coerceAtLeast(1)
-        surfaceHeight = height.coerceAtLeast(1)
+        try {
+            surfaceWidth = width.coerceAtLeast(1)
+            surfaceHeight = height.coerceAtLeast(1)
+        } catch (t: Throwable) {
+            reportFatalOnce("onSurfaceChanged", t)
+        }
     }
 
     override fun onDrawFrame(gl: GL10?) {
-        GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        try {
+            GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        val st = surfaceTexture
-        if (oesFrameAvailable.compareAndSet(true, false) && st != null) {
-            runCatching {
-                st.updateTexImage()
-                st.getTransformMatrix(oesTexMatrix)
+            val st = surfaceTexture
+            if (oesFrameAvailable.compareAndSet(true, false) && st != null) {
+                runCatching {
+                    st.updateTexImage()
+                    st.getTransformMatrix(oesTexMatrix)
+                }
             }
-        }
 
-        val (deskW, deskH) = desktopSizeProvider()
-        val fitted = ViewportCoordinateMapper.computeFittedViewport(
-            viewWidth = surfaceWidth,
-            viewHeight = surfaceHeight,
-            desktopWidth = deskW,
-            desktopHeight = deskH,
-        )
-        GLES20.glViewport(
-            fitted.offsetX.roundToInt(),
-            fitted.offsetY.roundToInt(),
-            fitted.drawnWidth.roundToInt().coerceAtLeast(1),
-            fitted.drawnHeight.roundToInt().coerceAtLeast(1),
-        )
-
-        synchronized(matrixLock) {
-            System.arraycopy(pendingViewportMatrix, 0, viewportMatrix, 0, 16)
-        }
-
-        val mode = videoModeProvider()
-        if (mode == VideoPipelineMode.HARDWARE_H264_OES) {
-            drawQuad(
-                program = oesProgram,
-                textureTarget = GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-                textureId = oesTexId,
-                texMatrix = oesTexMatrix,
+            val (deskW, deskH) = desktopSizeProvider()
+            val fitted = ViewportCoordinateMapper.computeFittedViewport(
+                viewWidth = surfaceWidth,
+                viewHeight = surfaceHeight,
+                desktopWidth = deskW,
+                desktopHeight = deskH,
             )
-        } else {
-            if (uploadSoftwareTexture(swTexId)) {
-                hasValidSwTexture = true
+            GLES20.glViewport(
+                safeRoundPx(fitted.offsetX, 0),
+                safeRoundPx(fitted.offsetY, 0),
+                safeRoundPx(fitted.drawnWidth, surfaceWidth).coerceAtLeast(1),
+                safeRoundPx(fitted.drawnHeight, surfaceHeight).coerceAtLeast(1),
+            )
+
+            synchronized(matrixLock) {
+                System.arraycopy(pendingViewportMatrix, 0, viewportMatrix, 0, 16)
             }
-            if (hasValidSwTexture) {
+
+            val mode = videoModeProvider()
+            if (mode == VideoPipelineMode.HARDWARE_H264_OES) {
                 drawQuad(
-                    program = swProgram,
-                    textureTarget = GLES20.GL_TEXTURE_2D,
-                    textureId = swTexId,
-                    texMatrix = swFlipTexMatrix,
+                    program = oesProgram,
+                    textureTarget = GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                    textureId = oesTexId,
+                    texMatrix = oesTexMatrix,
                 )
+            } else {
+                if (uploadSoftwareTexture(swTexId)) {
+                    hasValidSwTexture = true
+                }
+                if (hasValidSwTexture) {
+                    drawQuad(
+                        program = swProgram,
+                        textureTarget = GLES20.GL_TEXTURE_2D,
+                        textureId = swTexId,
+                        texMatrix = swFlipTexMatrix,
+                    )
+                }
             }
+        } catch (t: Throwable) {
+            reportFatalOnce("onDrawFrame", t)
         }
     }
 

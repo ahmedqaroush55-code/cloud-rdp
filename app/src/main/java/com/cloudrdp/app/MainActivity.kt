@@ -21,7 +21,6 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
@@ -37,14 +36,21 @@ import com.cloudrdp.nativeengine.RdpSessionState
 
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
-        CrashDiagnostics.install(applicationContext)
+        CrashDiagnostics.ensureInstalled(applicationContext)
         super.onCreate(savedInstanceState)
+        // Re-assert our wrapper in case framework/OEM init replaced the default handler.
+        CrashDiagnostics.ensureInstalled(applicationContext)
         enableEdgeToEdge()
         setContent {
             CloudRdpTheme {
                 CloudRdpAppRoot(activity = this)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        CrashDiagnostics.ensureInstalled(applicationContext)
     }
 }
 
@@ -56,6 +62,7 @@ fun CloudRdpAppRoot(
     val sessionState by vm.sessionState.collectAsStateWithLifecycle()
     val savedProfiles by vm.savedProfiles.collectAsStateWithLifecycle()
     val uiNotice by vm.uiNotice.collectAsStateWithLifecycle()
+    val formDraft by vm.formDraft.collectAsStateWithLifecycle()
     val mitmWarning by vm.mitmWarning.collectAsStateWithLifecycle()
     val videoPipelineMode by vm.videoPipelineMode.collectAsStateWithLifecycle()
     val hudStats by vm.hudStats.collectAsStateWithLifecycle()
@@ -72,15 +79,15 @@ fun CloudRdpAppRoot(
         sessionState is RdpSessionState.Connected ||
         sessionState is RdpSessionState.Reconnecting
 
-    val connectionFormStateHolder = rememberSaveableStateHolder()
-
-    // Surface the previous crash (JVM or native) so it can be copied and shared.
+    // Surface the previous crash (JVM or native) whenever the connection screen is shown.
     val appContext = activity.applicationContext
     val scope = rememberCoroutineScope()
     var crashReport by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) {
-        crashReport = withContext(Dispatchers.IO) {
-            runCatching { CrashDiagnostics.loadPendingReport(appContext) }.getOrNull()
+    LaunchedEffect(isSessionActive) {
+        if (!isSessionActive) {
+            crashReport = withContext(Dispatchers.IO) {
+                runCatching { CrashDiagnostics.loadPendingReport(appContext) }.getOrNull()
+            }
         }
     }
 
@@ -120,16 +127,17 @@ fun CloudRdpAppRoot(
             onLocalClipboardChanged = vm::onLocalClipboardChanged,
             onScancodeKey = vm::onScancodeKey,
             onCommitUnicodeText = vm::onCommitUnicodeText,
+            onFatalGlError = vm::onFatalRenderError,
             onDisconnect = vm::disconnectSession,
         )
     } else {
-        // Keep the form (host/IP, username, ...) across Connect -> failure round-trips.
-        connectionFormStateHolder.SaveableStateProvider("connection_form") {
         ConnectionScreen(
             sessionState = sessionState,
             savedProfiles = savedProfiles,
             uiNotice = uiNotice,
             engineInfo = engineInfo,
+            formDraft = formDraft,
+            onFormDraftChange = vm::updateFormDraft,
             onClearNotice = vm::clearNotice,
             onConnectSaved = { summary -> vm.unlockAndConnectProfile(activity, summary) },
             onEditSaved = { summary, onUnlocked ->
@@ -146,7 +154,6 @@ fun CloudRdpAppRoot(
                 }
             },
         )
-        }
     }
 
     // Explicit MITM Security Warning Dialog when a pinned server's certificate changes unexpectedly

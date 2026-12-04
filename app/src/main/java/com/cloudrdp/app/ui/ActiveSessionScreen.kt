@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.cloudrdp.app.CrashDiagnostics
 import com.cloudrdp.app.session.OverlayPointerUiState
 import com.cloudrdp.app.session.RdpGlSurfaceView
 import com.cloudrdp.input.GestureEffect
@@ -91,14 +92,21 @@ fun ActiveSessionScreen(
     onLocalClipboardChanged: (String) -> Unit,
     onScancodeKey: (code: Int, extended: Boolean, down: Boolean) -> Unit,
     onCommitUnicodeText: (CharSequence) -> Unit,
+    onFatalGlError: (String) -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val context = LocalContext.current
     var glViewRef by remember { mutableStateOf<RdpGlSurfaceView?>(null) }
     var overlayPointer by remember { mutableStateOf(OverlayPointerUiState()) }
 
-    val latestVideoMode by rememberUpdatedState(videoPipelineMode)
     val latestClipEnabled by rememberUpdatedState(clipboardSyncEnabled)
+
+    LaunchedEffect(sessionState::class.java.simpleName) {
+        CrashDiagnostics.breadcrumb(
+            context,
+            "ui:ActiveSessionScreen_mount state=${sessionState::class.java.simpleName}",
+        )
+    }
 
     BackHandler {
         glViewRef?.hideSoftKeyboard()
@@ -171,20 +179,32 @@ fun ActiveSessionScreen(
                     context = ctx,
                     onCodecSurfaceReady = onCodecSurfaceReady,
                     onCodecSurfaceReleased = onCodecSurfaceReleased,
-                    videoModeProvider = { latestVideoMode },
                     uploadSoftwareTexture = uploadSoftwareTextureOnGlThread,
                     onViewportSizeChanged = onViewportSizeChanged,
                     onGestureEffect = onGestureEffect,
                     onOverlayStateChanged = { overlayPointer = it },
                     onScancodeKey = onScancodeKey,
                     onCommitUnicodeText = onCommitUnicodeText,
+                    onFatalGlError = onFatalGlError,
                 ).also { view ->
-                    view.syncGestureSettings(interactionMode, magnifierEnabled, desktopW, desktopH)
+                    view.syncGestureSettings(
+                        interactionMode,
+                        magnifierEnabled,
+                        videoPipelineMode,
+                        desktopW,
+                        desktopH,
+                    )
                     glViewRef = view
                 }
             },
             update = { view ->
-                view.syncGestureSettings(interactionMode, magnifierEnabled, desktopW, desktopH)
+                view.syncGestureSettings(
+                    interactionMode,
+                    magnifierEnabled,
+                    videoPipelineMode,
+                    desktopW,
+                    desktopH,
+                )
                 glViewRef = view
             },
         )

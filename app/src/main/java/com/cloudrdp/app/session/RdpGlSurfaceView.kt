@@ -3,6 +3,8 @@ package com.cloudrdp.app.session
 import android.annotation.SuppressLint
 import android.content.Context
 import android.opengl.GLSurfaceView
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.view.KeyEvent
@@ -13,6 +15,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import com.cloudrdp.app.CrashDiagnostics
 import com.cloudrdp.input.GestureEffect
 import com.cloudrdp.input.GestureStateMachine
 import com.cloudrdp.input.InteractionMode
@@ -21,6 +24,10 @@ import com.cloudrdp.input.TouchAction
 import com.cloudrdp.input.TouchPointer
 import com.cloudrdp.input.ViewportTransform
 import com.cloudrdp.nativeengine.VideoPipelineMode
+import javax.microedition.khronos.egl.EGL10
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.egl.EGLDisplay
+import javax.microedition.khronos.egl.EGLSurface
 
 data class OverlayPointerUiState(
     val screenX: Float = 0f,
@@ -44,13 +51,13 @@ class RdpGlSurfaceView(
     context: Context,
     onCodecSurfaceReady: (Surface) -> Unit,
     onCodecSurfaceReleased: (Surface, () -> Unit) -> Unit,
-    videoModeProvider: () -> VideoPipelineMode,
     uploadSoftwareTexture: (texId: Int) -> Boolean,
     private val onViewportSizeChanged: (widthPx: Int, heightPx: Int) -> Unit,
     private val onGestureEffect: (GestureEffect) -> Unit,
     private val onOverlayStateChanged: (OverlayPointerUiState) -> Unit,
     private val onScancodeKey: (code: Int, extended: Boolean, down: Boolean) -> Unit,
     private val onCommitUnicodeText: (CharSequence) -> Unit,
+    private val onFatalGlError: (String) -> Unit,
 ) : GLSurfaceView(context) {
 
     @Volatile
@@ -59,6 +66,10 @@ class RdpGlSurfaceView(
     @Volatile
     var desktopHeight: Int = 720
 
+    @Volatile
+    var currentVideoMode: VideoPipelineMode = VideoPipelineMode.SOFTWARE_FALLBACK
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     val glRenderer: RdpGlRenderer
     private val gestureMachine: GestureStateMachine
     private var softKeyboardVisible: Boolean = false
@@ -69,11 +80,114 @@ class RdpGlSurfaceView(
         dispatchEffects(effects)
     }
 
+    private fun postFatalGlError(details: String) {
+        mainHandler.post { onFatalGlError(details) }
+    }
+
     init {
+        val appContext = context.applicationContext
         isFocusable = true
         isFocusableInTouchMode = true
         setEGLContextClientVersion(2)
         preserveEGLContextOnPause = true
+
+        // Resilient ES2 config chooser: accepts both 8880 and 8888 hardware configs (depth=0 or >=16)
+        // instead of GLSurfaceView's default SimpleEGLConfigChooser which strictly requires ALPHA=0, DEPTH=16.
+        setEGLConfigChooser(
+            object : EGLConfigChooser {
+                override fun chooseConfig(egl: EGL10, display: EGLDisplay): EGLConfig {
+                    CrashDiagnostics.installOnCurrentThread(appContext)
+                    val numConfig = IntArray(1)
+                    val primarySpec = intArrayOf(
+                        EGL10.EGL_RED_SIZE, 8,
+                        EGL10.EGL_GREEN_SIZE, 8,
+                        EGL10.EGL_BLUE_SIZE, 8,
+                        EGL10.EGL_DEPTH_SIZE, 0,
+                        EGL10.EGL_RENDERABLE_TYPE, 4, // EGL_OPENGL_ES2_BIT
+                        EGL10.EGL_NONE,
+                    )
+                    val fallbackSpec = intArrayOf(
+                        EGL10.EGL_RENDERABLE_TYPE, 4, // EGL_OPENGL_ES2_BIT
+                        EGL10.EGL_NONE,
+                    )
+                    val anyConfigSpec = intArrayOf(EGL10.EGL_NONE)
+                    val chosen = chooseFirstMatching(egl, display, primarySpec, numConfig)
+                        ?: chooseFirstMatching(egl, display, fallbackSpec, numConfig)
+                        ?: chooseFirstMatching(egl, display, anyConfigSpec, numConfig)
+                    if (chosen != null) {
+                        CrashDiagnostics.breadcrumb(appContext, "gl:eglChooseConfig:ok")
+                        return chosen
+                    }
+                    val msg = "No compatible EGL ES2 config (0x${Integer.toHexString(egl.eglGetError())})"
+                    CrashDiagnostics.breadcrumb(appContext, "gl:ERROR:$msg")
+                    postFatalGlError(msg)
+                    throw IllegalArgumentException(msg)
+                }
+
+                private fun chooseFirstMatching(
+                    egl: EGL10,
+                    display: EGLDisplay,
+                    attribSpec: IntArray,
+                    numConfig: IntArray,
+                ): EGLConfig? {
+                    if (!egl.eglChooseConfig(display, attribSpec, null, 0, numConfig)) {
+                        return null
+                    }
+                    val count = numConfig[0]
+                    if (count <= 0) return null
+                    val configs = arrayOfNulls<EGLConfig>(count)
+                    if (!egl.eglChooseConfig(display, attribSpec, configs, count, numConfig)) {
+                        return null
+                    }
+                    var firstValid: EGLConfig? = null
+                    val caveatOut = IntArray(1)
+                    for (cfg in configs) {
+                        if (cfg == null) continue
+                        if (firstValid == null) firstValid = cfg
+                        val isFast = egl.eglGetConfigAttrib(display, cfg, EGL10.EGL_CONFIG_CAVEAT, caveatOut) &&
+                            caveatOut[0] == EGL10.EGL_NONE
+                        if (isFast) return cfg
+                    }
+                    return firstValid
+                }
+            },
+        )
+
+        setEGLWindowSurfaceFactory(
+            object : EGLWindowSurfaceFactory {
+                override fun createWindowSurface(
+                    egl: EGL10,
+                    display: EGLDisplay,
+                    config: EGLConfig,
+                    nativeWindow: Any,
+                ): EGLSurface? {
+                    CrashDiagnostics.installOnCurrentThread(appContext)
+                    return try {
+                        val surface = egl.eglCreateWindowSurface(display, config, nativeWindow, null)
+                        if (surface == null || surface == EGL10.EGL_NO_SURFACE) {
+                            CrashDiagnostics.breadcrumb(
+                                appContext,
+                                "gl:WARN:eglCreateWindowSurface:0x${Integer.toHexString(egl.eglGetError())}",
+                            )
+                            null
+                        } else {
+                            CrashDiagnostics.breadcrumb(appContext, "gl:eglCreateWindowSurface:ok")
+                            surface
+                        }
+                    } catch (t: Throwable) {
+                        CrashDiagnostics.breadcrumb(
+                            appContext,
+                            "gl:WARN:eglCreateWindowSurface:${t::class.java.simpleName}:${t.message}",
+                        )
+                        null
+                    }
+                }
+
+                override fun destroySurface(egl: EGL10, display: EGLDisplay, surface: EGLSurface) {
+                    runCatching { egl.eglDestroySurface(display, surface) }
+                }
+            },
+        )
 
         val vc = ViewConfiguration.get(context)
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
@@ -86,12 +200,14 @@ class RdpGlSurfaceView(
         )
 
         glRenderer = RdpGlRenderer(
+            appContext = appContext,
             onRequestRender = { requestRender() },
             onCodecSurfaceReady = onCodecSurfaceReady,
             onCodecSurfaceReleased = onCodecSurfaceReleased,
-            videoModeProvider = videoModeProvider,
+            videoModeProvider = { currentVideoMode },
             desktopSizeProvider = { desktopWidth to desktopHeight },
             uploadSoftwareTexture = uploadSoftwareTexture,
+            onFatalGlError = { details -> postFatalGlError(details) },
         )
         setRenderer(glRenderer)
         renderMode = RENDERMODE_WHEN_DIRTY
@@ -100,11 +216,14 @@ class RdpGlSurfaceView(
     fun syncGestureSettings(
         mode: InteractionMode,
         magnifierEnabled: Boolean,
+        videoMode: VideoPipelineMode,
         deskW: Int,
         deskH: Int,
     ) {
         gestureMachine.interactionMode = mode
         gestureMachine.magnifierEnabled = magnifierEnabled
+        val modeChanged = currentVideoMode != videoMode
+        currentVideoMode = videoMode
         if (deskW != desktopWidth || deskH != desktopHeight) {
             desktopWidth = deskW
             desktopHeight = deskH
@@ -113,6 +232,9 @@ class RdpGlSurfaceView(
             requestRender()
         } else {
             gestureMachine.updateGeometry(width, height, deskW, deskH)
+            if (modeChanged) {
+                requestRender()
+            }
         }
     }
 
@@ -234,14 +356,21 @@ class RdpGlSurfaceView(
             desktopWidth = desktopWidth,
             desktopHeight = desktopHeight,
         )
-        loupeState = loupeState.copy(
-            screenX = scrX,
-            screenY = scrY,
+        val safeX = if (!scrX.isNaN() && scrX.isFinite()) scrX else 0f
+        val safeY = if (!scrY.isNaN() && scrY.isFinite()) scrY else 0f
+        val snapshot = loupeState.copy(
+            screenX = safeX,
+            screenY = safeY,
             rdpX = gestureMachine.cursorX,
             rdpY = gestureMachine.cursorY,
-            zoomScale = transform.scale,
+            zoomScale = if (!transform.scale.isNaN() && transform.scale.isFinite()) transform.scale else 1.0f,
         )
-        onOverlayStateChanged(loupeState)
+        loupeState = snapshot
+        if (isInLayout || Looper.myLooper() != Looper.getMainLooper()) {
+            post { onOverlayStateChanged(snapshot) }
+        } else {
+            onOverlayStateChanged(snapshot)
+        }
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
